@@ -33,6 +33,7 @@ serde_json = "1.0.150"
 indicatif = "0.17.8"
 memmap2 = "0.9.10"
 lru = "0.18.0"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3.8"
@@ -43,7 +44,10 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-window
 installers = ["shell", "powershell"]
 
 [workspace]
-members = ["."]
+members = [
+    ".",
+    "crates/gik-merge-ast",
+]
 
 [workspace.metadata.dist]
 # Global CI/Distribution settings

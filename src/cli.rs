@@ -160,11 +160,83 @@ pub enum Commands {
         /// Target in format <ref>:<path>
         target: String,
     },
+    /// Manage Gik mods and extensions
+    #[command(name = "mod")]
+    Mod {
+        #[command(subcommand)]
+        action: Option<ModAction>,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone, PartialEq)]
+pub enum ModAction {
+    /// List installed and available mods
+    List,
+    /// Install a mod (e.g. 'gik mod install merge-ast')
+    Install {
+        /// Name of the mod to install
+        name: String,
+    },
+    /// Uninstall/remove a mod
+    Uninstall {
+        /// Name of the mod to uninstall
+        name: String,
+    },
+    /// Inspect or configure merge-ast mod
+    #[command(name = "merge-ast")]
+    MergeAst {
+        /// Enable language(s) (comma-separated, e.g. rust,python,go)
+        #[arg(long)]
+        enable: Option<String>,
+        /// Disable language(s) (comma-separated)
+        #[arg(long)]
+        disable: Option<String>,
+        /// Reset enabled languages to default (all enabled)
+        #[arg(long)]
+        reset: bool,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_mod_commands() {
+        let cli = Cli::try_parse_from(["gik", "mod"]).unwrap();
+        match cli.command {
+            Commands::Mod { action } => assert_eq!(action, None),
+            _ => panic!("Expected Mod command"),
+        }
+
+        let cli = Cli::try_parse_from(["gik", "mod", "list"]).unwrap();
+        match cli.command {
+            Commands::Mod { action } => assert_eq!(action, Some(ModAction::List)),
+            _ => panic!("Expected Mod List command"),
+        }
+
+        let cli = Cli::try_parse_from(["gik", "mod", "install", "merge-ast"]).unwrap();
+        match cli.command {
+            Commands::Mod { action } => assert_eq!(
+                action,
+                Some(ModAction::Install {
+                    name: "merge-ast".to_string()
+                })
+            ),
+            _ => panic!("Expected Mod Install command"),
+        }
+
+        let cli = Cli::try_parse_from(["gik", "mod", "merge-ast", "--enable", "rust,python"]).unwrap();
+        match cli.command {
+            Commands::Mod { action } => match action {
+                Some(ModAction::MergeAst { enable, .. }) => {
+                    assert_eq!(enable, Some("rust,python".to_string()));
+                }
+                _ => panic!("Expected ModAction::MergeAst"),
+            },
+            _ => panic!("Expected Mod command"),
+        }
+    }
 
     #[test]
     fn test_parse_init() {

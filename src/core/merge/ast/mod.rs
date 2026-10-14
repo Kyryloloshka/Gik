@@ -1,0 +1,113 @@
+use crate::core::merge::strategy::MergeResult;
+use crate::core::mods::{
+    find_language_by_path, find_mod_binary, is_language_enabled_for_path, MERGE_AST_MOD_NAME,
+};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AstMergeRequest {
+    pub path: String,
+    pub language: String,
+    pub base: Option<String>,
+    pub ours: String,
+    pub theirs: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AstMergeResponse {
+    /// "resolved", "conflict", or "unsupported"
+    pub status: String,
+    pub merged: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+    pub base: Option<String>,
+    pub message: Option<String>,
+}
+
+/// Attempts to merge a file using the AST helper mod (`gik-merge-ast`).
+/// Returns `Some(MergeResult)` if AST processing completed (either resolved or verified conflict),
+/// or `None` if the mod is missing, language disabled, syntax unparseable, or error occurred
+/// (which triggers graceful fallback to standard line-based `TextMergeStrategy`).
+pub fn try_ast_merge(
+    path: &str,
+    base: Option<&[u8]>,
+    ours: &[u8],
+    theirs: &[u8],
+) -> Option<MergeResult> {
+    // 1. Check if the language is supported and enabled
+    let lang_def = find_language_by_path(path)?;
+    if !is_language_enabled_for_path(path) {
+        return None;
+    }
+
+    // 2. Check if the merge-ast helper binary is installed
+    let bin_path = find_mod_binary(MERGE_AST_MOD_NAME)?;
+
+    // 3. Convert contents to UTF-8 (AST merge only operates on valid text)
+    let ours_str = std::str::from_utf8(ours).ok()?.to_string();
+    let theirs_str = std::str::from_utf8(theirs).ok()?.to_string();
+    let base_str = match base {
+        Some(b) => Some(std::str::from_utf8(b).ok()?.to_string()),
+        None => None,
+    };
+
+    let req = AstMergeRequest {
+        path: path.to_string(),
+        language: lang_def.id.to_string(),
+        base: base_str,
+        ours: ours_str,
+        theirs: theirs_str,
+    };
+
+    let req_json = serde_json::to_vec(&req).ok()?;
+
+    // 4. Spawn helper process with piped stdin / stdout
+    let mut child = Command::new(bin_path)
+        .arg("merge")
+        .arg("--lang")
+        .arg(lang_def.id)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&req_json);
+    }
+
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let resp: AstMergeResponse = serde_json::from_slice(&output.stdout).ok()?;
+    match resp.status.as_str() {
+        "resolved" => {
+            let merged_content = resp.merged?.into_bytes();
+            Some(MergeResult::Resolved(merged_content))
+        }
+        "conflict" => {
+            let conflict_ours = resp
+                .ours
+                .map(|s| s.into_bytes())
+                .unwrap_or_else(|| ours.to_vec());
+            let conflict_theirs = resp
+                .theirs
+                .map(|s| s.into_bytes())
+                .unwrap_or_else(|| theirs.to_vec());
+            let conflict_base = resp
+                .base
+                .map(|s| s.into_bytes())
+                .or_else(|| base.map(|b| b.to_vec()));
+            Some(MergeResult::Conflict {
+                base: conflict_base,
+                ours: conflict_ours,
+                theirs: conflict_theirs,
+            })
+        }
+        _ => None, // "unsupported" or syntax parse error -> signals fallback to text merge
+    }
+}

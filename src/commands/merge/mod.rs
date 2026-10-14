@@ -113,12 +113,45 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
                     Vec::new()
                 };
 
-                let result =
-                    text_strategy.merge(base_content.as_deref(), &ours_content, &theirs_content);
+                let ast_result = crate::core::merge::ast::try_ast_merge(
+                    &path,
+                    base_content.as_deref(),
+                    &ours_content,
+                    &theirs_content,
+                );
+
+                let (result, was_ast_merged) = match ast_result {
+                    Some(res @ MergeResult::Resolved(_)) => (res, true),
+                    Some(res @ MergeResult::Conflict { .. }) => (res, false),
+                    None => {
+                        let text_res = text_strategy.merge(
+                            base_content.as_deref(),
+                            &ours_content,
+                            &theirs_content,
+                        );
+                        if let MergeResult::Conflict { .. } = &text_res {
+                            if crate::core::mods::should_suggest_ast_mod(&path) {
+                                println!(
+                                    "{}",
+                                    format!(
+                                        "Hint: Conflict in {}. Install AST merge with 'gik mod install merge-ast' for smart syntax-level resolution.",
+                                        path
+                                    )
+                                    .cyan()
+                                );
+                            }
+                        }
+                        (text_res, false)
+                    }
+                };
 
                 match result {
                     MergeResult::Resolved(content) => {
-                        println!("Auto-merged {}", path);
+                        if was_ast_merged {
+                            println!("Auto-merged {} (AST syntax merge)", path);
+                        } else {
+                            println!("Auto-merged {}", path);
+                        }
                         write_content_to_disk(&content, &path)?;
                         crate::commands::stage::stage(storage, path)?;
                     }
