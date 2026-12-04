@@ -1,6 +1,7 @@
 pub mod languages;
 pub mod merger;
 pub mod parser;
+pub mod syntax;
 
 use clap::{Parser, Subcommand};
 use languages::Language;
