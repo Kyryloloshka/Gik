@@ -5,6 +5,7 @@
 //! whitespace, so the file can be rebuilt byte-for-byte via [`Container::render`].
 
 use crate::languages::Language;
+use std::cell::Cell;
 use std::collections::HashMap;
 use tree_sitter::Node;
 
@@ -110,8 +111,15 @@ pub fn parse(source: &str, lang: Language) -> Result<SyntaxDoc, ParseError> {
             lang.name()
         )));
     }
-    let b = Builder { src: source, lang };
-    let container = b.build_container(root, 0, source.len(), true);
+    let b = Builder {
+        src: source,
+        lang,
+        span_error: Cell::new(false),
+    };
+    let container = b.build_container(root, 0, source.len(), &[]);
+    if b.span_error.get() {
+        return Err(ParseError::SyntaxError("internal span error".into()));
+    }
     Ok(SyntaxDoc {
         source: source.to_string(),
         root: container,
@@ -151,22 +159,62 @@ fn is_comment(n: Node) -> bool {
 
 /// Nodes that attach to the following member.
 fn is_attachable(n: Node) -> bool {
-    is_comment(n) || n.kind() == "attribute_item"
+    is_comment(n) || matches!(n.kind(), "attribute_item" | "decorator")
 }
 
-/// Collects leaf token texts (comments as single normalized tokens).
-fn collect_tokens(n: Node, src: &str, out: &mut Vec<String>) {
+/// Nodes whose exact text is significant (whitespace inside is not insignificant).
+fn is_exact_text(n: Node) -> bool {
+    let k = n.kind();
+    k.contains("string")
+        || k.contains("char_literal")
+        || k.contains("character")
+        || k.contains("heredoc")
+        || k.contains("regex")
+        || k.contains("raw_literal")
+}
+
+/// Appends a structure-aware, whitespace-insensitive serialization of `n`:
+/// named inner nodes become `(kind child ...)`, leaf tokens their exact text,
+/// comments their whitespace-normalized text. Text not covered by any child
+/// (other than whitespace) is kept as well.
+fn serialize(n: Node, src: &str, out: &mut String) {
+    let text = src.get(n.byte_range()).unwrap_or("");
     if is_comment(n) {
-        out.push(normalize_ws(src.get(n.byte_range()).unwrap_or("")));
-    } else if n.child_count() == 0 {
-        let t = src.get(n.byte_range()).unwrap_or("").trim();
-        if !t.is_empty() {
-            out.push(t.to_string());
-        }
+        out.push_str(&normalize_ws(text));
+    } else if n.child_count() == 0 || is_exact_text(n) {
+        out.push_str(text);
     } else {
+        let named = n.is_named();
+        if named {
+            out.push('(');
+            out.push_str(n.kind());
+        }
+        let mut first = !named;
+        let mut pos = n.start_byte();
+        let sep = |out: &mut String, first: &mut bool| {
+            if !*first {
+                out.push(' ');
+            }
+            *first = false;
+        };
         let mut cur = n.walk();
         for c in n.children(&mut cur) {
-            collect_tokens(c, src, out);
+            let gap = src.get(pos..c.start_byte()).unwrap_or("");
+            if !gap.trim().is_empty() {
+                sep(out, &mut first);
+                out.push_str(&normalize_ws(gap));
+            }
+            sep(out, &mut first);
+            serialize(c, src, out);
+            pos = c.end_byte();
+        }
+        let gap = src.get(pos..n.end_byte()).unwrap_or("");
+        if !gap.trim().is_empty() {
+            sep(out, &mut first);
+            out.push_str(&normalize_ws(gap));
+        }
+        if named {
+            out.push(')');
         }
     }
 }
@@ -175,7 +223,7 @@ fn collect_tokens(n: Node, src: &str, out: &mut Vec<String>) {
 struct Span<'t> {
     start: usize,
     end: usize,
-    /// Attached leading nodes and trailing same-line comments.
+    /// Attached leading nodes, trailing same-line comments and absorbed `;`/`,` tokens.
     extra: Vec<Node<'t>>,
     main: Node<'t>,
 }
@@ -183,11 +231,20 @@ struct Span<'t> {
 struct Builder<'a> {
     src: &'a str,
     lang: Language,
+    /// Set when a span did not map onto valid source text (reported by `parse`).
+    span_error: Cell<bool>,
 }
 
 impl<'a> Builder<'a> {
     fn text(&self, start: usize, end: usize) -> &'a str {
-        self.src.get(start..end).unwrap_or("")
+        match self.src.get(start..end) {
+            Some(t) => t,
+            None => {
+                debug_assert!(false, "invalid span {start}..{end}");
+                self.span_error.set(true);
+                ""
+            }
+        }
     }
 
     fn node_text(&self, n: Node) -> &'a str {
@@ -195,17 +252,20 @@ impl<'a> Builder<'a> {
     }
 
     /// Splits the named children of `parent` into member spans.
-    fn spans<'t>(&self, parent: Node<'t>) -> Vec<Span<'t>> {
+    /// `lead` are comments outside `parent` that attach to its first member.
+    fn spans<'t>(&self, parent: Node<'t>, lead: &[Node<'t>]) -> Vec<Span<'t>> {
         let mut spans: Vec<Span<'t>> = Vec::new();
-        let mut pending: Vec<Node<'t>> = Vec::new();
+        let mut pending: Vec<Node<'t>> = lead.to_vec();
         let mut cur = parent.walk();
         for child in parent.children(&mut cur) {
             if !child.is_named() {
-                // A `;` directly after a member (C/C++ `class A {};`) belongs to it.
-                if child.kind() == ";" && pending.is_empty() {
+                // A `;` or `,` directly after a member (C/C++ `class A {};`,
+                // interface `a: number;`) belongs to it.
+                if matches!(child.kind(), ";" | ",") && pending.is_empty() {
                     if let Some(last) = spans.last_mut() {
                         if self.text(last.end, child.start_byte()).trim().is_empty() {
                             last.end = child.end_byte();
+                            last.extra.push(child);
                         }
                     }
                 }
@@ -264,8 +324,8 @@ impl<'a> Builder<'a> {
 
     /// Builds the container whose members are the named children of `parent`.
     /// `[start, end)` is the region the container's separators must cover.
-    fn build_container(&self, parent: Node, start: usize, end: usize, _root: bool) -> Container {
-        let spans = self.spans(parent);
+    fn build_container<'t>(&self, parent: Node<'t>, start: usize, end: usize, lead: &[Node<'t>]) -> Container {
+        let spans = self.spans(parent, lead);
         let mut c = Container::default();
         let mut prev_end = start;
         let mut counters: HashMap<String, usize> = HashMap::new();
@@ -286,15 +346,16 @@ impl<'a> Builder<'a> {
         seen: &mut HashMap<String, usize>,
     ) -> Member {
         let text = self.text(sp.start, sp.end).to_string();
-        let mut toks = Vec::new();
-        for n in sp.extra.iter().filter(|n| n.end_byte() <= sp.main.start_byte()) {
-            collect_tokens(*n, self.src, &mut toks);
+        let mut nodes: Vec<Node> = sp.extra.clone();
+        nodes.push(sp.main);
+        nodes.sort_by_key(|n| n.start_byte());
+        let mut fingerprint = String::new();
+        for (i, n) in nodes.iter().enumerate() {
+            if i > 0 {
+                fingerprint.push(' ');
+            }
+            serialize(*n, self.src, &mut fingerprint);
         }
-        collect_tokens(sp.main, self.src, &mut toks);
-        for n in sp.extra.iter().filter(|n| n.start_byte() >= sp.main.end_byte()) {
-            collect_tokens(*n, self.src, &mut toks);
-        }
-        let fingerprint = toks.join(" ");
 
         let inner = self.unwrap(sp.main);
         let kind = inner.kind().to_string();
@@ -332,7 +393,25 @@ impl<'a> Builder<'a> {
             return None;
         }
         let body_node = inner.child_by_field_name("body")?;
-        let spans = self.spans(body_node);
+        // Python: a comment on the first line(s) of the body is a child of the
+        // class node, before the `block`; attach it to the first member unless
+        // it sits on the header line.
+        let mut lead: Vec<Node> = Vec::new();
+        let mut header_row = None;
+        let mut w = inner.walk();
+        for c in inner.children(&mut w) {
+            if c.start_byte() >= body_node.start_byte() {
+                break;
+            }
+            if is_comment(c) {
+                if header_row.is_some_and(|r| c.start_position().row > r) {
+                    lead.push(c);
+                }
+            } else {
+                header_row = Some(c.end_position().row);
+            }
+        }
+        let spans = self.spans(body_node, &lead);
         let first = spans.first()?;
         let last = spans.last()?;
         if first.start < sp.start || last.end > sp.end {
@@ -344,7 +423,7 @@ impl<'a> Builder<'a> {
         let tail = tail_full.trim_start();
         let region_start = sp.start + head.len();
         let region_end = last.end + (tail_full.len() - tail.len());
-        let body = self.build_container(body_node, region_start, region_end, false);
+        let body = self.build_container(body_node, region_start, region_end, &lead);
         Some(Box::new(ContainerMember {
             head: head.to_string(),
             body,
@@ -392,10 +471,15 @@ impl<'a> Builder<'a> {
         match (self.lang, n.kind()) {
             (Language::Rust, "impl_item") => {
                 let ty = normalize_ws(self.node_text(n.child_by_field_name("type")?));
-                return Some(match n.child_by_field_name("trait") {
+                let generics = n
+                    .child_by_field_name("type_parameters")
+                    .map(|g| normalize_ws(self.node_text(g)))
+                    .unwrap_or_default();
+                let head = match n.child_by_field_name("trait") {
                     Some(t) => format!("{} for {}", normalize_ws(self.node_text(t)), ty),
                     None => ty,
-                });
+                };
+                return Some(format!("{generics}{}{head}", if generics.is_empty() { "" } else { " " }));
             }
             (Language::Go, "method_declaration") => {
                 let name = self.node_text(n.child_by_field_name("name")?);
@@ -420,6 +504,10 @@ impl<'a> Builder<'a> {
         while let Some(d) = cur.child_by_field_name("declarator") {
             cur = d;
             descended = true;
+            // C++ `A::f`: key on the full qualified name.
+            if cur.kind() == "qualified_identifier" {
+                return Some(normalize_ws(self.node_text(cur)));
+            }
             if let Some(name) = cur.child_by_field_name("name") {
                 return Some(normalize_ws(self.node_text(name)));
             }
@@ -644,5 +732,187 @@ end
     #[test]
     fn json_is_unsupported() {
         assert!(matches!(parse("{}", Language::Json), Err(ParseError::Unsupported(_))));
+    }
+
+    fn fp(src: &str, lang: Language, idx: usize) -> String {
+        doc(src, lang).root.members[idx].fingerprint.clone()
+    }
+
+    #[test]
+    fn fingerprint_is_structure_aware_for_python() {
+        let a = "def f(x):
+    if x:
+        a
+        b
+";
+        let b = "def f(x):
+    if x:
+        a
+    b
+";
+        assert_ne!(fp(a, Language::Python, 0), fp(b, Language::Python, 0));
+        // Same structure, different indent width.
+        let c = "def f(x):
+  if x:
+    a
+    b
+";
+        assert_eq!(fp(a, Language::Python, 0), fp(c, Language::Python, 0));
+    }
+
+    #[test]
+    fn fingerprint_reindented_rust_fn_equal() {
+        let a = "fn f() {
+    if x {
+        g();
+    }
+}
+";
+        let b = "fn f() {
+if x {
+g();
+}
+}
+";
+        assert_eq!(fp(a, Language::Rust, 0), fp(b, Language::Rust, 0));
+    }
+
+    #[test]
+    fn fingerprint_preserves_string_literal_whitespace() {
+        let a = "fn f() { g(\"hello \"); }
+";
+        let b = "fn f() { g(\"hello\"); }
+";
+        assert_ne!(fp(a, Language::Rust, 0), fp(b, Language::Rust, 0));
+        let c = "x = \"hello \"
+";
+        let d = "x = \"hello\"
+";
+        assert_ne!(fp(c, Language::Python, 0), fp(d, Language::Python, 0));
+    }
+
+    #[test]
+    fn fingerprint_includes_absorbed_tokens() {
+        let all = |src: &str, lang| {
+            doc(src, lang).root.members.iter().map(|m| m.fingerprint.clone()).collect::<Vec<_>>().join("|")
+        };
+        assert_ne!(all("class A {}
+", Language::TypeScript), all("class A {};
+", Language::TypeScript));
+        let semi = "interface I {
+  a: number;
+}
+";
+        let comma = "interface I {
+  a: number,
+}
+";
+        let body = |s: &str| {
+            let d = doc(s, Language::TypeScript);
+            let c = d.root.members[0].children.as_ref().unwrap();
+            c.body.members[0].fingerprint.clone()
+        };
+        assert_ne!(body(semi), body(comma));
+        assert_eq!(doc(comma, Language::TypeScript).root.render(), comma);
+        // C++ trailing `;` after a class is absorbed into the member.
+        let with = "class A {};
+";
+        let d = doc(with, Language::Cpp);
+        assert_eq!(d.root.render(), with);
+        assert!(d.root.members.iter().any(|m| m.fingerprint.contains(';')));
+    }
+
+    #[test]
+    fn ts_decorators_attach_to_following_member() {
+        let src = "class A {
+  @Input() name: string;
+  @Dec() m() {}
+  @Dec()
+  n() {}
+}
+";
+        let d = doc(src, Language::TypeScript);
+        let body = &d.root.members[0].children.as_ref().unwrap().body;
+        assert_eq!(body.members.len(), 3, "{:?}", keys(body));
+        assert!(body.members[0].text.starts_with("@Input()"));
+        assert!(body.members[1].text.starts_with("@Dec() m()"), "{:?}", body.members[1].text);
+        assert!(body.members[1].key.contains("m"), "{}", body.members[1].key);
+        assert!(body.members[2].text.starts_with("@Dec()
+  n()"));
+        assert_eq!(d.root.render(), src);
+        let js = "class A {
+  @Dec() m() {}
+}
+";
+        let d = doc(js, Language::JavaScript);
+        assert_eq!(d.root.members[0].children.as_ref().unwrap().body.members.len(), 1);
+    }
+
+    #[test]
+    fn rust_impl_keys_include_generics() {
+        let src = "impl<T: A> X for Foo<T> {}
+impl<T: B> X for Foo<T> {}
+impl  <T:  A>  X for Foo<T> {}
+";
+        let d = doc(src, Language::Rust);
+        let k = keys(&d.root);
+        assert_ne!(k[0], k[1]);
+        assert!(!k[1].contains('~') || k[0] != k[1]);
+        assert!(k[2].ends_with("~1") && k[2].starts_with(k[0]), "{k:?}");
+    }
+
+    #[test]
+    fn cpp_qualified_names_are_full_keys() {
+        let src = "void A::f() {}
+void B::f() {}
+int N::C::g(int a) { return a; }
+";
+        let d = doc(src, Language::Cpp);
+        assert_eq!(
+            keys(&d.root),
+            vec!["function_definition:A::f", "function_definition:B::f", "function_definition:N::C::g"]
+        );
+    }
+
+    #[test]
+    fn crlf_round_trip() {
+        let rust = RUST_SRC.replace('\n', "\r\n");
+        let d = doc(&rust, Language::Rust);
+        assert_eq!(d.root.render(), rust);
+        let imp = d.root.members.iter().find(|m| m.key == "impl_item:Foo").unwrap();
+        assert!(imp.children.is_some());
+        let py = PY_SRC.replace('\n', "\r\n");
+        let d = doc(&py, Language::Python);
+        assert_eq!(d.root.render(), py);
+    }
+
+    #[test]
+    fn python_class_leading_comment_attaches_to_first_method() {
+        let src = "class A:  # header
+    # about f
+    def f(self):
+        pass
+
+    def g(self):
+        pass
+";
+        let d = doc(src, Language::Python);
+        assert_eq!(d.root.render(), src);
+        let c = d.root.members[0].children.as_ref().unwrap();
+        assert_eq!(keys(&c.body), vec!["function_definition:f", "function_definition:g"]);
+        assert!(c.body.members[0].text.starts_with("# about f
+    def f"));
+        assert!(c.head.ends_with("# header"), "{:?}", c.head);
+        // Blank-line separated comment stays a standalone member.
+        let src2 = "class A:
+    # lone
+
+    def f(self):
+        pass
+";
+        let d2 = doc(src2, Language::Python);
+        assert_eq!(d2.root.render(), src2);
+        let c2 = d2.root.members[0].children.as_ref().unwrap();
+        assert_eq!(c2.body.members.len(), 2);
     }
 }
