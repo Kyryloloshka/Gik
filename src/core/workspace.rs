@@ -140,12 +140,7 @@ pub fn restore_workspace(storage: &Storage, target_commit: &Hash) -> Result<()> 
             if disk_hash == &hash {
                 if let Ok(meta) = std::fs::metadata(&path) {
                     let size = meta.len();
-                    let mtime = meta
-                        .modified()
-                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-                        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                        .unwrap_or(std::time::Duration::from_secs(0))
-                        .as_secs();
+                    let mtime = crate::core::utils::index_mtime(&meta);
 
                     new_index_entries.insert(
                         path,
@@ -179,12 +174,7 @@ pub fn restore_workspace(storage: &Storage, target_commit: &Hash) -> Result<()> 
 
         let meta = std::fs::metadata(&path)?;
         let size = meta.len();
-        let mtime = meta
-            .modified()
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap_or(std::time::Duration::from_secs(0))
-            .as_secs();
+        let mtime = crate::core::utils::index_mtime(&meta);
 
         new_index_entries.insert(path, crate::core::models::IndexEntry {
             hash,
@@ -375,11 +365,15 @@ fn scan_and_stage(storage: &Storage, _matcher: &IgnoreMatcher) -> Result<()> {
 
     drop(tx);
 
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     for (normalized_path, hash, size, mtime) in rx {
         let entry = crate::core::models::IndexEntry {
             hash: hash.clone(),
             size,
-            mtime,
+            mtime: crate::core::utils::smudge_racy_mtime(mtime, now_secs),
         };
         let old_entry = storage.index().get_staged_entry(&normalized_path)?;
         storage.index().set_staged_entry(&normalized_path, &entry)?;

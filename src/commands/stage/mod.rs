@@ -38,12 +38,7 @@ pub fn stage(storage: &Storage, path: String) -> Result<()> {
                     crate::core::objects::hash_blob(&file, size)?
                 };
 
-                let mtime = metadata
-                    .modified()
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                    .unwrap_or(std::time::Duration::from_secs(0))
-                    .as_secs();
+                let mtime = crate::core::utils::index_mtime(&metadata);
 
                 let file = File::open(&path)?;
                 let old_entry = storage.index().stage_file(
@@ -123,12 +118,7 @@ fn stage_directory(
                 let meta = file.metadata()?;
                 let hash = crate::core::objects::hash_blob(&file, meta.len())?;
 
-                let mtime = meta
-                    .modified()
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                    .unwrap_or(std::time::Duration::from_secs(0))
-                    .as_secs();
+                let mtime = crate::core::utils::index_mtime(&meta);
 
                 let file = File::open(&path)?;
                 storage
