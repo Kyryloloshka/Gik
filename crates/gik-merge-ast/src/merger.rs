@@ -8,7 +8,7 @@ use crate::languages::Language;
 use crate::syntax::{has_errors, parse, Container, ContainerMember, Member, SyntaxDoc};
 use crate::textmerge::{diff3, render_conflict};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Result of a 3-way merge.
 #[derive(Debug, Clone)]
@@ -156,10 +156,13 @@ impl<'a> Side<'a> {
 ///    key = same member.
 /// 2. *Decide*: for each key `merge_member` applies the decision table
 ///    (unchanged side -> take the other, both changed -> recurse / diff3 / conflict).
-/// 3. *Order*: ours' order is the skeleton; members only present in theirs are
-///    inserted right after the nearest preceding theirs-member that is in the
-///    output (or at the start).
-/// 4. *Assemble*: re-join members with separators (`pick_separator`).
+/// 3. *Order*: ours' order is the skeleton; a member only present in theirs is
+///    anchored after the nearest preceding theirs-member X that is in the output
+///    (or at the start) and placed after X *and after any ours-only members
+///    immediately following X*. So when both sides append at the end, ours'
+///    additions come first, then theirs'.
+/// 4. *Assemble*: re-join members with separators (`gap_overrides` for gaps where
+///    one side edited the text and the other inserted members, else `pick_separator`).
 ///
 /// Returns `None` when the text between members was changed incompatibly on
 /// both sides; the caller then reports the whole container as one conflict.
@@ -201,16 +204,21 @@ fn merge_container(
             continue;
         }
         if let Some(piece) = decide(key, ctx) {
-            let at = anchor
+            let mut at = anchor
                 .as_ref()
                 .and_then(|a| items.iter().position(|it| &it.key == a))
                 .map_or(0, |p| p + 1);
+            // Skip ours-only members that directly follow the anchor.
+            while items.get(at).is_some_and(|it| t_side.index_of(&it.key).is_none()) {
+                at += 1;
+            }
             items.insert(at, Item { key: key.clone(), piece, own_sep: theirs.separators[i].clone() });
             anchor = Some(key.clone());
         }
     }
 
     // 4. assemble
+    let overrides = gap_overrides(&items, [b_side.as_ref(), Some(&o_side), Some(&t_side)]);
     let mut out = String::new();
     for i in 0..=items.len() {
         let prev = i.checked_sub(1).map(|p| items[p].key.as_str());
@@ -219,7 +227,10 @@ fn merge_container(
             Some(it) => it.own_sep.as_str(),
             None => ours.separators.last().map(String::as_str).unwrap_or(""),
         };
-        let sep = pick_separator(prev, next, [b_side.as_ref(), Some(&o_side), Some(&t_side)], fallback)?;
+        let sep = match overrides.get(&i) {
+            Some(sep) => sep.clone(),
+            None => pick_separator(prev, next, [b_side.as_ref(), Some(&o_side), Some(&t_side)], fallback)?,
+        };
         match items.get(i).map(|it| &it.piece) {
             Some(Piece::Text(t)) => {
                 out.push_str(&sep);
@@ -246,11 +257,14 @@ fn merge_container(
 ///
 /// If the pair is adjacent in all three versions this is a real 3-way pick:
 /// unchanged on one side -> the other side's text; both changed differently ->
-/// ours' text if both are pure whitespace, else `None` (we must not silently
-/// drop a comment or punctuation, so the container becomes a conflict).
+/// ours' text if both are pure whitespace, else a line diff3 of the three texts,
+/// else `None` (we must not silently drop a comment or punctuation, so the
+/// container becomes a conflict).
 /// If the pair is not adjacent in some versions (a member was inserted/removed
 /// there), ours' separator wins when ours has it, then theirs', and finally
-/// `fallback` (the separator that preceded `next` on its own side).
+/// `fallback` (the separator that preceded `next` on its own side). Gaps where
+/// one side *edited* the text and the other inserted members are handled before
+/// by [`gap_overrides`], so that no side's edit is lost.
 fn pick_separator(
     prev: Option<&str>,
     next: Option<&str>,
@@ -270,7 +284,7 @@ fn pick_separator(
             } else if o.trim().is_empty() && t.trim().is_empty() {
                 o
             } else {
-                return None;
+                return diff3(b, o, t).ok();
             }
         }
         (_, Some(o), _) => o,
@@ -278,6 +292,71 @@ fn pick_separator(
         _ => fallback,
     };
     Some(picked.to_string())
+}
+
+/// Gap texts for output gaps where one side edited the separator text between two
+/// base members P and Q (adjacent in base) while the other side inserted members
+/// between them. `pick_separator` would only see the inserting side adjacent to
+/// the new members and drop the edit. Here the edited text is kept right after P
+/// and the inserter's first separator follows it (one newline is shared so the
+/// blank-line layout does not grow). Keyed by the index of the gap in the output
+/// (the gap before `items[i]`).
+fn gap_overrides(items: &[Item], [b, o, t]: [Option<&Side>; 3]) -> HashMap<usize, String> {
+    let mut map = HashMap::new();
+    let Some(b) = b else { return map };
+    let in_base = |it: &Item| b.index_of(&it.key).is_some();
+    let mut i = 0;
+    while i < items.len() {
+        if in_base(&items[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < items.len() && !in_base(&items[i]) {
+            i += 1;
+        }
+        let p = start.checked_sub(1).map(|k| items[k].key.as_str());
+        let q = items.get(i).map(|it| it.key.as_str());
+        let Some(base_gap) = b.separator_between(p, q) else { continue };
+        let (Some(oc), Some(tc)) = (chain(o, p, q), chain(t, p, q)) else { continue };
+        // Exactly one side inserted members; the other one kept a single (maybe edited) gap.
+        let (inserter, edited) = match (oc.len(), tc.len()) {
+            (n, 1) if n > 1 => (oc, tc),
+            (1, n) if n > 1 => (tc, oc),
+            _ => continue,
+        };
+        if edited[0] != base_gap {
+            map.insert(start, join_gap(edited[0], inserter[0]));
+        }
+    }
+    map
+}
+
+/// The separators of `side` from `prev` to `next`, when only members unknown to
+/// the base lie between them (one slot per gap: `n + 1` slots for `n` members).
+fn chain<'a>(side: Option<&Side<'a>>, prev: Option<&str>, next: Option<&str>) -> Option<Vec<&'a str>> {
+    let side = side?;
+    let pi: isize = match prev {
+        None => -1,
+        Some(k) => side.index_of(k)? as isize,
+    };
+    let ni = match next {
+        None => side.keys.len(),
+        Some(k) => side.index_of(k)?,
+    };
+    if (ni as isize) <= pi {
+        return None;
+    }
+    let first = (pi + 1) as usize;
+    Some(side.c.separators[first..=ni].iter().map(String::as_str).collect())
+}
+
+/// `edited + inserted`, sharing one newline when both sides of the join have it.
+fn join_gap(edited: &str, inserted: &str) -> String {
+    match (edited.ends_with('\n'), inserted.strip_prefix('\n')) {
+        (true, Some(rest)) => format!("{edited}{rest}"),
+        _ => format!("{edited}{inserted}"),
+    }
 }
 
 /// `path > key`, or just `key` at the top level.

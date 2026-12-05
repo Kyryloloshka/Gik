@@ -82,12 +82,47 @@ fn align_ordinals(reference: &[Member], other: &[Member]) -> Vec<String> {
     keys
 }
 
+/// Similarity signature of an import: the text with brace contents removed and,
+/// for brace-less imports, without the final path segment. `use a::{b, c};` and
+/// `use a::{b, c, d};` share `use a::{}`; `use a::b::C;` and `use a::b::D;` share
+/// `use a::b::`; `use a::X;` and `use z::Y;` share nothing.
+fn import_signature(text: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '{' => {
+                if depth == 0 {
+                    out.push_str("{}");
+                }
+                depth += 1;
+            }
+            '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let out = out.trim().trim_end_matches(';').trim_end().to_string();
+    if out.contains("{}") {
+        return out;
+    }
+    match out.rfind([':', '/', '.', ' ']) {
+        Some(i) => out[..=i].to_string(),
+        None => out,
+    }
+}
+
 /// Edited imports: base `use a::{b,c};` became `use a::{b,c,d};` on one side and
 /// `use a::{b,c,e};` on the other. Keyed by full text that is "removed on both
 /// sides + two different additions", which would silently produce two competing
-/// imports. We pair the i-th such removed import with the i-th import added only
-/// by ours and only by theirs and give them the same key, so the merger sees a
+/// imports. A removed import is paired with the import added only by ours and the
+/// one added only by theirs, and all three get the same key, so the merger sees a
 /// both-modified member and reports a conflict instead of duplicating.
+///
+/// Pairing is by similarity ([`import_signature`]) and only when it is unambiguous:
+/// exactly one removed, one ours-new and one theirs-new import share a signature.
+/// Unrelated additions (e.g. both sides dropped an import and each added a different
+/// one from elsewhere) are never paired, and never by position.
 fn pair_edited_imports(
     lang: Language,
     base: &[Member],
@@ -101,14 +136,30 @@ fn pair_edited_imports(
     let set = |keys: &[String]| keys.iter().cloned().collect::<HashSet<String>>();
     let (bs, os, ts) = (set(base_keys), set(ours_keys), set(theirs_keys));
 
-    let removed = (0..base.len()).filter(|&i| is_import(&base[i]) && !os.contains(&base_keys[i]) && !ts.contains(&base_keys[i]));
-    let ours_new = (0..ours.len()).filter(|&i| is_import(&ours[i]) && !bs.contains(&ours_keys[i]) && !ts.contains(&ours_keys[i]));
-    let theirs_new = (0..theirs.len()).filter(|&i| is_import(&theirs[i]) && !bs.contains(&theirs_keys[i]) && !os.contains(&theirs_keys[i]));
+    let removed: Vec<usize> = (0..base.len())
+        .filter(|&i| is_import(&base[i]) && !os.contains(&base_keys[i]) && !ts.contains(&base_keys[i]))
+        .collect();
+    let ours_new: Vec<usize> = (0..ours.len())
+        .filter(|&i| is_import(&ours[i]) && !bs.contains(&ours_keys[i]) && !ts.contains(&ours_keys[i]))
+        .collect();
+    let theirs_new: Vec<usize> = (0..theirs.len())
+        .filter(|&i| is_import(&theirs[i]) && !bs.contains(&theirs_keys[i]) && !os.contains(&theirs_keys[i]))
+        .collect();
 
-    let triples: Vec<(usize, usize, usize)> =
-        removed.zip(ours_new).zip(theirs_new).map(|((r, o), t)| (r, o, t)).collect();
-    for (r, o, t) in triples {
-        ours_keys[o] = base_keys[r].clone();
-        theirs_keys[t] = base_keys[r].clone();
+    let sigs = |ms: &[Member], idx: &[usize]| -> Vec<String> {
+        idx.iter().map(|&i| import_signature(&ms[i].text)).collect()
+    };
+    let (rs, osg, tsg) = (sigs(base, &removed), sigs(ours, &ours_new), sigs(theirs, &theirs_new));
+    let count = |v: &[String], s: &str| v.iter().filter(|x| x.as_str() == s).count();
+
+    for (ri, sig) in rs.iter().enumerate() {
+        if count(&rs, sig) != 1 || count(&osg, sig) != 1 || count(&tsg, sig) != 1 {
+            continue;
+        }
+        let (Some(oi), Some(ti)) = (osg.iter().position(|x| x == sig), tsg.iter().position(|x| x == sig)) else {
+            continue;
+        };
+        ours_keys[ours_new[oi]] = base_keys[removed[ri]].clone();
+        theirs_keys[theirs_new[ti]] = base_keys[removed[ri]].clone();
     }
 }

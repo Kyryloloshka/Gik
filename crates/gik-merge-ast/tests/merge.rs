@@ -30,9 +30,7 @@ fn rust_adds_at_different_places() {
     let ours = "fn a() {}\n\nfn x() {}\n\nfn y() {}\n";
     let theirs = "fn x() {}\n\nfn b() {}\n\nfn y() {}\n";
     let m = resolved(base, ours, theirs, Language::Rust);
-    assert!(pos(&m, "fn a()") < pos(&m, "fn x()"));
-    assert!(pos(&m, "fn x()") < pos(&m, "fn b()"), "theirs' fn goes after its predecessor:\n{m}");
-    assert!(pos(&m, "fn b()") < pos(&m, "fn y()"));
+    assert_eq!(m, "fn a() {}\n\nfn x() {}\n\nfn b() {}\n\nfn y() {}\n");
     assert!(!has_errors(&m, Language::Rust));
 }
 
@@ -42,7 +40,7 @@ fn rust_different_lines_of_same_fn_use_diff3() {
     let ours = base.replace("let a = 1;", "let a = 10;");
     let theirs = base.replace("let d = 4;", "let d = 40;");
     let m = resolved(base, &ours, &theirs, Language::Rust);
-    assert!(m.contains("let a = 10;") && m.contains("let d = 40;"));
+    assert_eq!(m, "fn f() {\n    let a = 10;\n    let b = 2;\n    let c = 3;\n    let d = 40;\n}\n");
 }
 
 #[test]
@@ -51,8 +49,10 @@ fn rust_both_add_method_to_same_impl() {
     let ours = "struct S;\n\nimpl S {\n    fn one(&self) {}\n\n    fn two(&self) {}\n}\n";
     let theirs = "struct S;\n\nimpl S {\n    fn one(&self) {}\n\n    fn three(&self) {}\n}\n";
     let m = resolved(base, ours, theirs, Language::Rust);
-    assert_eq!(m.matches("impl S").count(), 1);
-    assert!(m.contains("fn one") && m.contains("fn two") && m.contains("fn three"));
+    assert_eq!(
+        m,
+        "struct S;\n\nimpl S {\n    fn one(&self) {}\n\n    fn two(&self) {}\n\n    fn three(&self) {}\n}\n"
+    );
     assert!(!has_errors(&m, Language::Rust));
 }
 
@@ -86,7 +86,10 @@ fn rust_delete_vs_modify_conflicts() {
     let theirs = "fn a() {}\n\nfn f() { 2; }\n";
     let (m, reason) = conflict(base, ours, theirs, Language::Rust);
     assert!(reason.contains("function_item:f"));
-    assert!(m.contains("<<<<<<< ours"));
+    assert_eq!(
+        m,
+        "fn a() {}\n\n<<<<<<< ours\n||||||| base\nfn f() { 1; }\n=======\nfn f() { 2; }\n>>>>>>> theirs\n"
+    );
 }
 
 #[test]
@@ -161,7 +164,10 @@ fn ast_resolves_where_line_merge_conflicts() {
     let theirs = "fn main() {}\n\nfn from_theirs() {\n    2;\n}\n";
     assert!(diff3(base, ours, theirs).is_err(), "line merge should conflict");
     let m = resolved(base, ours, theirs, Language::Rust);
-    assert!(m.contains("fn from_ours") && m.contains("fn from_theirs") && m.contains("fn main"));
+    assert_eq!(
+        m,
+        "fn main() {}\n\nfn from_ours() {\n    1;\n}\n\nfn from_theirs() {\n    2;\n}\n"
+    );
     assert!(!has_errors(&m, Language::Rust));
 }
 
@@ -213,8 +219,44 @@ fn trailing_comment_edits_in_separators_are_kept() {
     let ours = "fn a() {}\n// ours note\n";
     let theirs = "fn a() {}\n\nfn t() {}\n";
     let m = resolved(base, ours, theirs, Language::Rust);
-    assert!(m.contains("fn t()"));
-    assert!(m.contains("ours note") || m.contains("fn a"));
+    assert_eq!(m, "fn a() {}\n// ours note\n\nfn t() {}\n");
+}
+
+#[test]
+fn trailing_comment_from_theirs_is_kept_when_ours_appends_fn() {
+    let base = "fn a() {}\n";
+    let ours = "fn a() {}\n\nfn o() {}\n";
+    let theirs = "fn a() {}\n// theirs note\n";
+    let m = resolved(base, ours, theirs, Language::Rust);
+    assert_eq!(m, "fn a() {}\n// theirs note\n\nfn o() {}\n");
+}
+
+#[test]
+fn both_edit_same_gap_differently_conflicts_not_drops() {
+    let base = "fn a() {}\n\nfn b() {}\n";
+    let ours = "fn a() {}\n// one\nfn b() {}\n";
+    let theirs = "fn a() {}\n// two\nfn b() {}\n";
+    let (m, _) = conflict(base, ours, theirs, Language::Rust);
+    assert!(m.contains("// one") && m.contains("// two"), "{m}");
+}
+
+// Ordering: ours' additions come first, then theirs' (both append at the end).
+#[test]
+fn both_append_ours_first_then_theirs() {
+    let base = "fn a() {}\n";
+    let ours = "fn a() {}\n\nfn o1() {}\n\nfn o2() {}\n";
+    let theirs = "fn a() {}\n\nfn t1() {}\n\nfn t2() {}\n";
+    let m = resolved(base, ours, theirs, Language::Rust);
+    assert_eq!(m, "fn a() {}\n\nfn o1() {}\n\nfn o2() {}\n\nfn t1() {}\n\nfn t2() {}\n");
+}
+
+#[test]
+fn removed_import_not_paired_with_unrelated_additions() {
+    let base = "use alpha::A;\nuse beta::B;\n\nfn m() {}\n";
+    let ours = "use beta::B;\nuse gamma::C;\n\nfn m() {}\n";
+    let theirs = "use beta::B;\nuse delta::D;\n\nfn m() {}\n";
+    let m = resolved(base, ours, theirs, Language::Rust);
+    assert_eq!(m, "use beta::B;\nuse gamma::C;\nuse delta::D;\n\nfn m() {}\n");
 }
 
 #[test]

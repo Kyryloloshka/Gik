@@ -69,6 +69,31 @@ pub fn diff3(base: &str, ours: &str, theirs: &str) -> Result<String, ()> {
     if ours == base {
         return Ok(theirs.to_string());
     }
+    // `last` and `last\n` must be the same line: merge with terminated lines and
+    // restore the trailing newline from the sides afterwards (ours wins on a tie).
+    let terminated = |s: &str| {
+        if s.is_empty() || s.ends_with('\n') {
+            s.to_string()
+        } else {
+            format!("{s}\n")
+        }
+    };
+    let (nb, no, nt) = (terminated(base), terminated(ours), terminated(theirs));
+    let mut merged = diff3_terminated(&nb, &no, &nt)?;
+    let reference = if ours.is_empty() { theirs } else { ours };
+    if !reference.ends_with('\n') && merged.ends_with('\n') {
+        merged.pop();
+    }
+    Ok(merged)
+}
+
+fn diff3_terminated(base: &str, ours: &str, theirs: &str) -> Result<String, ()> {
+    if ours == theirs || theirs == base {
+        return Ok(ours.to_string());
+    }
+    if ours == base {
+        return Ok(theirs.to_string());
+    }
     let b: Vec<&str> = base.split_inclusive('\n').collect();
     let o: Vec<&str> = ours.split_inclusive('\n').collect();
     let t: Vec<&str> = theirs.split_inclusive('\n').collect();
@@ -198,6 +223,18 @@ mod tests {
     #[test]
     fn unchanged_side_takes_other() {
         assert_eq!(diff3("a\n", "a\n", "a\nb\n"), Ok("a\nb\n".to_string()));
+    }
+
+    #[test]
+    fn missing_trailing_newline_is_normalised() {
+        // theirs appends a line to a base without trailing newline; ours edits the first line.
+        assert_eq!(diff3("a\nlast", "A\nlast", "a\nlast\nmore"), Ok("A\nlast\nmore".to_string()));
+        // same last line with / without newline must not clash
+        assert_eq!(diff3("a\nlast", "a\nlast\n", "a\nlast"), Ok("a\nlast\n".to_string()));
+        assert_eq!(diff3("a\nlast\n", "A\nlast", "a\nlast\n"), Ok("A\nlast".to_string()));
+        assert_eq!(diff3("a\nlast\n", "A\nlast\n", "a\nlast"), Ok("A\nlast\n".to_string()));
+        // sides disagree about the trailing newline: ours wins
+        assert_eq!(diff3("a\nb\n", "A\nb", "a\nB\n"), Ok("A\nB".to_string()));
     }
 
     #[test]
