@@ -26,8 +26,17 @@ pub struct AstMergeResponse {
     pub message: Option<String>,
 }
 
+/// Result of a completed AST merge attempt.
+pub struct AstMergeOutcome {
+    pub result: MergeResult,
+    /// On conflict: the whole file where only conflicting members carry markers.
+    pub conflict_markers: Option<Vec<u8>>,
+    /// On conflict: description of the conflicting members.
+    pub message: Option<String>,
+}
+
 /// Attempts to merge a file using the AST helper mod (`gik-merge-ast`).
-/// Returns `Some(MergeResult)` if AST processing completed (either resolved or verified conflict),
+/// Returns `Some(AstMergeOutcome)` if AST processing completed (either resolved or verified conflict),
 /// or `None` if the mod is missing, language disabled, syntax unparseable, or error occurred
 /// (which triggers graceful fallback to standard line-based `TextMergeStrategy`).
 pub fn try_ast_merge(
@@ -35,7 +44,7 @@ pub fn try_ast_merge(
     base: Option<&[u8]>,
     ours: &[u8],
     theirs: &[u8],
-) -> Option<MergeResult> {
+) -> Option<AstMergeOutcome> {
     // 1. Check if the language is supported and enabled
     let lang_def = find_language_by_path(path)?;
     if !is_language_enabled_for_path(path) {
@@ -87,7 +96,11 @@ pub fn try_ast_merge(
     match resp.status.as_str() {
         "resolved" => {
             let merged_content = resp.merged?.into_bytes();
-            Some(MergeResult::Resolved(merged_content))
+            Some(AstMergeOutcome {
+                result: MergeResult::Resolved(merged_content),
+                conflict_markers: None,
+                message: None,
+            })
         }
         "conflict" => {
             let conflict_ours = resp
@@ -102,10 +115,14 @@ pub fn try_ast_merge(
                 .base
                 .map(|s| s.into_bytes())
                 .or_else(|| base.map(|b| b.to_vec()));
-            Some(MergeResult::Conflict {
-                base: conflict_base,
-                ours: conflict_ours,
-                theirs: conflict_theirs,
+            Some(AstMergeOutcome {
+                result: MergeResult::Conflict {
+                    base: conflict_base,
+                    ours: conflict_ours,
+                    theirs: conflict_theirs,
+                },
+                conflict_markers: resp.merged.map(|s| s.into_bytes()),
+                message: resp.message,
             })
         }
         _ => None, // "unsupported" or syntax parse error -> signals fallback to text merge

@@ -120,9 +120,19 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
                     &theirs_content,
                 );
 
+                let mut ast_markers: Option<Vec<u8>> = None;
                 let (result, was_ast_merged) = match ast_result {
-                    Some(res @ MergeResult::Resolved(_)) => (res, true),
-                    Some(res @ MergeResult::Conflict { .. }) => (res, false),
+                    Some(o) => {
+                        if let MergeResult::Conflict { .. } = &o.result {
+                            if let Some(m) = &o.message {
+                                println!("AST merge: {}", m);
+                            }
+                            ast_markers = o.conflict_markers;
+                            (o.result, false)
+                        } else {
+                            (o.result, true)
+                        }
+                    }
                     None => {
                         let text_res = text_strategy.merge(
                             base_content.as_deref(),
@@ -174,18 +184,12 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
                         println!("");
 
                         if resolve_all_manually {
-                            let mut combined = Vec::new();
-                            combined.extend_from_slice(b"<<<<<<< HEAD\n");
-                            combined.extend_from_slice(&ours);
-                            if !ours.ends_with(b"\n") && !ours.is_empty() {
-                                combined.extend_from_slice(b"\n");
-                            }
-                            combined.extend_from_slice(b"=======\n");
-                            combined.extend_from_slice(&theirs);
-                            if !theirs.ends_with(b"\n") && !theirs.is_empty() {
-                                combined.extend_from_slice(b"\n");
-                            }
-                            combined.extend_from_slice(format!(">>>>>>> {}\n", target).as_bytes());
+                            let combined = conflict_file_content(
+                                ast_markers.as_deref(),
+                                &ours,
+                                &theirs,
+                                target,
+                            );
 
                             write_content_to_disk(&combined, &path)?;
                             println!("Conflict markers written to {}.", path);
@@ -233,19 +237,12 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
                                 crate::commands::stage::stage(storage, path)?;
                             }
                             4 => {
-                                let mut combined = Vec::new();
-                                combined.extend_from_slice(b"<<<<<<< HEAD\n");
-                                combined.extend_from_slice(&ours);
-                                if !ours.ends_with(b"\n") && !ours.is_empty() {
-                                    combined.extend_from_slice(b"\n");
-                                }
-                                combined.extend_from_slice(b"=======\n");
-                                combined.extend_from_slice(&theirs);
-                                if !theirs.ends_with(b"\n") && !theirs.is_empty() {
-                                    combined.extend_from_slice(b"\n");
-                                }
-                                combined
-                                    .extend_from_slice(format!(">>>>>>> {}\n", target).as_bytes());
+                                let combined = conflict_file_content(
+                                    ast_markers.as_deref(),
+                                    &ours,
+                                    &theirs,
+                                    target,
+                                );
 
                                 write_content_to_disk(&combined, &path)?;
 
@@ -258,19 +255,12 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
                             }
                             5 => {
                                 resolve_all_manually = true;
-                                let mut combined = Vec::new();
-                                combined.extend_from_slice(b"<<<<<<< HEAD\n");
-                                combined.extend_from_slice(&ours);
-                                if !ours.ends_with(b"\n") && !ours.is_empty() {
-                                    combined.extend_from_slice(b"\n");
-                                }
-                                combined.extend_from_slice(b"=======\n");
-                                combined.extend_from_slice(&theirs);
-                                if !theirs.ends_with(b"\n") && !theirs.is_empty() {
-                                    combined.extend_from_slice(b"\n");
-                                }
-                                combined
-                                    .extend_from_slice(format!(">>>>>>> {}\n", target).as_bytes());
+                                let combined = conflict_file_content(
+                                    ast_markers.as_deref(),
+                                    &ours,
+                                    &theirs,
+                                    target,
+                                );
 
                                 write_content_to_disk(&combined, &path)?;
                                 println!("Conflict markers written to {}.", path);
@@ -390,3 +380,29 @@ fn write_content_to_disk(content: &[u8], path: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+/// Content to write for a manually-resolved conflict: AST-localized markers when
+/// available, otherwise whole-file markers.
+fn conflict_file_content(
+    ast_markers: Option<&[u8]>,
+    ours: &[u8],
+    theirs: &[u8],
+    target: &str,
+) -> Vec<u8> {
+    if let Some(m) = ast_markers {
+        return m.to_vec();
+    }
+    let mut combined = Vec::new();
+    combined.extend_from_slice(b"<<<<<<< HEAD\n");
+    combined.extend_from_slice(ours);
+    if !ours.ends_with(b"\n") && !ours.is_empty() {
+        combined.extend_from_slice(b"\n");
+    }
+    combined.extend_from_slice(b"=======\n");
+    combined.extend_from_slice(theirs);
+    if !theirs.ends_with(b"\n") && !theirs.is_empty() {
+        combined.extend_from_slice(b"\n");
+    }
+    combined.extend_from_slice(format!(">>>>>>> {}\n", target).as_bytes());
+    combined
+}

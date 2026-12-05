@@ -121,6 +121,14 @@ pub fn find_mod_binary(mod_name: &str) -> Option<PathBuf> {
         _ => return None,
     };
 
+    // 0. Explicit override (tests, developers)
+    if let Some(over) = std::env::var_os("GIK_MERGE_AST_BIN") {
+        let path = PathBuf::from(over);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
     // 1. Check ~/.gik/mods/bin
     if let Ok(bin_dir) = get_mods_bin_dir() {
         let path = bin_dir.join(bin_name);
