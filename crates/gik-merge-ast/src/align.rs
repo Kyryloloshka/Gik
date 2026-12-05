@@ -14,7 +14,7 @@
 
 use crate::languages::Language;
 use crate::syntax::Member;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Per-version key lists, parallel to the member slices they were computed from.
 pub struct AlignedKeys {
@@ -57,24 +57,36 @@ fn align_ordinals(reference: &[Member], other: &[Member]) -> Vec<String> {
     let mut keys: Vec<String> = other.iter().map(|m| m.key.clone()).collect();
     let ref_ord: Vec<&Member> = reference.iter().filter(|m| is_ordinal(m)).collect();
     let oth_ord: Vec<usize> = (0..other.len()).filter(|&i| is_ordinal(&other[i])).collect();
-    let same = |a: &Member, b: &Member| a.kind == b.kind && a.fingerprint == b.fingerprint;
+
+    // (kind, fingerprint) -> number of ordinal members / first key, per side.
+    let mut ref_count: HashMap<(&str, &str), (usize, &str)> = HashMap::new();
+    for r in &ref_ord {
+        ref_count
+            .entry((r.kind.as_str(), r.fingerprint.as_str()))
+            .and_modify(|e| e.0 += 1)
+            .or_insert((1, r.key.as_str()));
+    }
+    let mut oth_count: HashMap<(&str, &str), usize> = HashMap::new();
+    for &j in &oth_ord {
+        *oth_count.entry((other[j].kind.as_str(), other[j].fingerprint.as_str())).or_insert(0) += 1;
+    }
+    let ref_keys: HashSet<&str> = ref_ord.iter().map(|r| r.key.as_str()).collect();
 
     let mut claimed: HashSet<String> = HashSet::new();
     let mut unmatched = Vec::new();
     for &i in &oth_ord {
-        let m = &other[i];
-        let in_ref: Vec<&&Member> = ref_ord.iter().filter(|r| same(r, m)).collect();
-        let in_other = oth_ord.iter().filter(|&&j| same(&other[j], m)).count();
-        if in_ref.len() == 1 && in_other == 1 {
-            keys[i] = in_ref[0].key.clone();
-            claimed.insert(keys[i].clone());
-        } else {
-            unmatched.push(i);
+        let id = (other[i].kind.as_str(), other[i].fingerprint.as_str());
+        match (ref_count.get(&id), oth_count.get(&id)) {
+            (Some(&(1, ref_key)), Some(&1)) => {
+                keys[i] = ref_key.to_string();
+                claimed.insert(keys[i].clone());
+            }
+            _ => unmatched.push(i),
         }
     }
     for i in unmatched {
         let key = &other[i].key;
-        let exists = ref_ord.iter().any(|r| &r.key == key);
+        let exists = ref_keys.contains(key.as_str());
         if exists && !claimed.insert(key.clone()) {
             keys[i] = format!("{key}!");
         }

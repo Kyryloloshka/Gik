@@ -55,12 +55,41 @@ fn parse_side(src: &str, lang: Language, role: &str) -> Result<SyntaxDoc, MergeO
     parse(src, lang).map_err(|e| MergeOutcome::Unsupported(format!("{role}: {e}")))
 }
 
+type ParseHandle<'scope> = std::io::Result<std::thread::ScopedJoinHandle<'scope, Result<SyntaxDoc, MergeOutcome>>>;
+
+/// Parses one version on its own thread with a large stack (deep nesting).
+fn spawn_parse<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    src: &'env str,
+    lang: Language,
+    role: &'static str,
+) -> ParseHandle<'scope> {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn_scoped(scope, move || parse_side(src, lang, role))
+}
+
+fn join_parse(h: ParseHandle<'_>) -> Result<SyntaxDoc, MergeOutcome> {
+    match h {
+        Ok(h) => h
+            .join()
+            .unwrap_or_else(|_| Err(MergeOutcome::Unsupported("parse thread panicked".into()))),
+        Err(e) => Err(MergeOutcome::Unsupported(format!("cannot start parse thread: {e}"))),
+    }
+}
+
 /// Top level of the structural merge: parse -> merge root container -> verify.
 fn merge_structural(base: Option<&str>, ours: &str, theirs: &str, lang: Language) -> MergeOutcome {
-    let docs = (|| {
-        let b = base.map(|b| parse_side(b, lang, "base")).transpose()?;
-        Ok((b, parse_side(ours, lang, "ours")?, parse_side(theirs, lang, "theirs")?))
-    })();
+    // Parse the three versions in parallel; each parse gets its own large stack.
+    let docs = std::thread::scope(|scope| {
+        let hb = base.map(|b| spawn_parse(scope, b, lang, "base"));
+        let ho = spawn_parse(scope, ours, lang, "ours");
+        let ht = spawn_parse(scope, theirs, lang, "theirs");
+        let b = hb.map(join_parse).transpose();
+        let o = join_parse(ho);
+        let t = join_parse(ht);
+        Ok::<_, MergeOutcome>((b?, o?, t?))
+    });
     let (base_doc, ours_doc, theirs_doc) = match docs {
         Ok(d) => d,
         Err(outcome) => return outcome,
@@ -124,11 +153,21 @@ struct Item {
 struct Side<'a> {
     c: &'a Container,
     keys: &'a [String],
+    /// key -> index of its first occurrence in `keys`.
+    index: HashMap<&'a str, usize>,
 }
 
 impl<'a> Side<'a> {
+    fn new(c: &'a Container, keys: &'a [String]) -> Self {
+        let mut index = HashMap::with_capacity(keys.len());
+        for (i, k) in keys.iter().enumerate() {
+            index.entry(k.as_str()).or_insert(i);
+        }
+        Side { c, keys, index }
+    }
+
     fn index_of(&self, key: &str) -> Option<usize> {
-        self.keys.iter().position(|k| k == key)
+        self.index.get(key).copied()
     }
 
     fn member(&self, key: &str) -> Option<&'a Member> {
@@ -175,9 +214,9 @@ fn merge_container(
 ) -> Option<String> {
     // 1. match
     let keys = align(base.map(|c| c.members.as_slice()), &ours.members, &theirs.members, ctx.lang);
-    let b_side = base.and_then(|c| keys.base.as_deref().map(|k| Side { c, keys: k }));
-    let o_side = Side { c: ours, keys: &keys.ours };
-    let t_side = Side { c: theirs, keys: &keys.theirs };
+    let b_side = base.and_then(|c| keys.base.as_deref().map(|k| Side::new(c, k)));
+    let o_side = Side::new(ours, &keys.ours);
+    let t_side = Side::new(theirs, &keys.theirs);
 
     // 2. decide (+ 3. order: ours skeleton first)
     let decide = |key: &str, ctx: &mut Ctx| {
@@ -188,34 +227,58 @@ fn merge_container(
         );
         merge_member(key, b, o, t, path, ctx)
     };
-    let mut items: Vec<Item> = Vec::new();
+    // Items live in an arena threaded by a singly linked list so that theirs-only
+    // members are inserted in O(1). Handle 0 is the list head, node `i` has handle
+    // `i + 1`; a link of 0 means "end of list".
+    let mut nodes: Vec<Item> = Vec::new();
+    let mut link: Vec<usize> = vec![0];
+    let mut handle_of: HashMap<&str, usize> = HashMap::new();
+    let mut tail = 0usize;
     for (i, key) in keys.ours.iter().enumerate() {
         if let Some(piece) = decide(key, ctx) {
-            items.push(Item { key: key.clone(), piece, own_sep: ours.separators[i].clone() });
+            nodes.push(Item { key: key.clone(), piece, own_sep: ours.separators[i].clone() });
+            let h = nodes.len();
+            link.push(0);
+            link[tail] = h;
+            tail = h;
+            handle_of.entry(key.as_str()).or_insert(h);
         }
     }
     // theirs-only members: inserted after their nearest surviving predecessor.
-    let mut anchor: Option<String> = None;
+    let mut anchor: Option<&str> = None;
     for (i, key) in keys.theirs.iter().enumerate() {
         if o_side.index_of(key).is_some() {
-            if items.iter().any(|it| &it.key == key) {
-                anchor = Some(key.clone());
+            if handle_of.contains_key(key.as_str()) {
+                anchor = Some(key.as_str());
             }
             continue;
         }
         if let Some(piece) = decide(key, ctx) {
-            let mut at = anchor
-                .as_ref()
-                .and_then(|a| items.iter().position(|it| &it.key == a))
-                .map_or(0, |p| p + 1);
+            let mut pred = anchor.and_then(|a| handle_of.get(a).copied()).unwrap_or(0);
             // Skip ours-only members that directly follow the anchor.
-            while items.get(at).is_some_and(|it| t_side.index_of(&it.key).is_none()) {
-                at += 1;
+            let mut at = link[pred];
+            while at != 0 && t_side.index_of(&nodes[at - 1].key).is_none() {
+                pred = at;
+                at = link[at];
             }
-            items.insert(at, Item { key: key.clone(), piece, own_sep: theirs.separators[i].clone() });
-            anchor = Some(key.clone());
+            nodes.push(Item { key: key.clone(), piece, own_sep: theirs.separators[i].clone() });
+            let h = nodes.len();
+            link.push(at);
+            link[pred] = h;
+            handle_of.entry(key.as_str()).or_insert(h);
+            anchor = Some(key.as_str());
         }
     }
+    let items: Vec<Item> = {
+        let mut order = Vec::with_capacity(nodes.len());
+        let mut h = link[0];
+        while h != 0 {
+            order.push(h - 1);
+            h = link[h];
+        }
+        let mut slots: Vec<Option<Item>> = nodes.into_iter().map(Some).collect();
+        order.into_iter().filter_map(|i| slots[i].take()).collect()
+    };
 
     // 4. assemble
     let overrides = gap_overrides(&items, [b_side.as_ref(), Some(&o_side), Some(&t_side)]);

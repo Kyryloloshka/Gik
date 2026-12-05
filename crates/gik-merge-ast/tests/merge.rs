@@ -327,3 +327,27 @@ fn rust_conflict_markers_use_crlf() {
     assert!(m.contains("<<<<<<< ours\r\n"), "{m:?}");
     assert!(!m.replace("\r\n", "").contains('\n'), "{m:?}");
 }
+
+/// Regression: alignment/assembly used to be quadratic in the number of members
+/// (20k top-level fns took ~7 s in release). Must stay roughly linear.
+#[test]
+fn large_container_merges_in_linear_time() {
+    fn fn_src(i: usize, v: &str) -> String {
+        format!("fn f{i}(x: i32) -> i32 {{\n    let y = x + {i};\n    y * {v}\n}}\n")
+    }
+    let n = 20_000;
+    let join = |edit: &dyn Fn(usize) -> &'static str, extra: &str| {
+        let mut s = (0..n).map(|i| fn_src(i, edit(i))).collect::<Vec<_>>().join("\n");
+        s.push_str(extra);
+        s
+    };
+    let base = join(&|_| "0", "");
+    let ours = join(&|i| if i % 10 == 0 { "1" } else { "0" }, "\nfn ours_new() {}\n");
+    let theirs = join(&|i| if i % 10 == 5 { "2" } else { "0" }, "\nfn theirs_new() {}\n");
+    let start = std::time::Instant::now();
+    let merged = resolved(&base, &ours, &theirs, Language::Rust);
+    let elapsed = start.elapsed();
+    assert!(merged.contains("fn ours_new") && merged.contains("fn theirs_new"));
+    assert!(pos(&merged, "fn ours_new") < pos(&merged, "fn theirs_new"));
+    assert!(elapsed.as_secs_f64() < 6.0, "20k-fn merge took {elapsed:?} (quadratic regression?)");
+}
