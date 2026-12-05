@@ -19,24 +19,37 @@ pub fn auto_stage(storage: &Storage) -> Result<()> {
 
     // 3. Remove files from index that have been deleted from disk
     let disk_files = get_disk_state(storage)?;
-    let index_files = storage.index().get_all_staged_files()?;
-    for (path, _) in index_files {
-        if !disk_files.contains_key(&path) {
-            let old_entry = storage.index().unstage_file(&path)?;
-            if let Some(_e) = old_entry.clone() {
-                storage.log_action(crate::core::models::UndoAction::UpdateIndex {
-                    path: path.clone(),
-                    old_entry,
-                    new_entry: None,
-                });
-            }
-        }
-    }
+    let deleted = storage
+        .index()
+        .get_all_staged_files()?
+        .into_iter()
+        .filter(|(path, _)| !disk_files.contains_key(path))
+        .map(|(path, _)| (path, None));
+    storage.index().apply_updates(deleted)?;
 
     // 4. Commit transaction batch
     storage.commit_batch(crate::core::models::CommandType::Stage, "gik stage .")?;
 
     Ok(())
+}
+
+/// Hashes the file at `path`, stores its blob if missing and returns the index
+/// entry to stage for it. Does not touch the index itself.
+pub fn prepare_index_entry(
+    storage: &Storage,
+    path: &std::path::Path,
+) -> Result<crate::core::models::IndexEntry> {
+    let meta = std::fs::metadata(path)?;
+    let size = meta.len();
+    let hash = crate::core::objects::hash_blob(&std::fs::File::open(path)?, size)?;
+    if !storage.objects().contains_object(&hash)? {
+        crate::core::objects::compress_blob(std::fs::File::open(path)?, size, &hash, storage)?;
+    }
+    Ok(crate::core::models::IndexEntry {
+        hash,
+        size,
+        mtime: crate::core::utils::index_mtime(&meta),
+    })
 }
 
 /// Only removes files from the index that are now ignored according to ignore rules.
@@ -421,40 +434,31 @@ fn scan_and_stage(storage: &Storage, _matcher: &IgnoreMatcher) -> Result<()> {
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    for (normalized_path, hash, size, mtime) in rx {
-        let entry = crate::core::models::IndexEntry {
-            hash: hash.clone(),
-            size,
-            mtime: crate::core::utils::smudge_racy_mtime(mtime, now_secs),
-        };
-        let old_entry = storage.index().get_staged_entry(&normalized_path)?;
-        storage.index().set_staged_entry(&normalized_path, &entry)?;
-        storage.log_action(crate::core::models::UndoAction::UpdateIndex {
-            path: normalized_path,
-            old_entry,
-            new_entry: Some(entry),
-        });
-    }
+    let updates: Vec<_> = rx
+        .into_iter()
+        .map(|(normalized_path, hash, size, mtime)| {
+            let entry = crate::core::models::IndexEntry {
+                hash,
+                size,
+                mtime: crate::core::utils::smudge_racy_mtime(mtime, now_secs),
+            };
+            (normalized_path, Some(entry))
+        })
+        .collect();
+    storage.index().apply_updates(updates)?;
 
     Ok(())
 }
 
 fn remove_ignored_from_index(storage: &Storage, matcher: &IgnoreMatcher) -> Result<()> {
-    let currently_staged = storage.index().get_all_staged_files()?;
-    for (path, _) in currently_staged {
+    let mut removed = Vec::new();
+    for (path, _) in storage.index().get_all_staged_files()? {
         if matcher.is_ignored(&path) {
             println!("Removing ignored file from index: {}", path);
-            let old_entry = storage.index().unstage_file(&path)?;
-            if let Some(_e) = old_entry.clone() {
-                storage.log_action(crate::core::models::UndoAction::UpdateIndex {
-                    path: path.clone(),
-                    old_entry,
-                    new_entry: None,
-                });
-            }
+            removed.push((path, None));
         }
     }
-    Ok(())
+    storage.index().apply_updates(removed)
 }
 
 fn build_walker(root: &std::path::Path) -> WalkBuilder {
@@ -512,5 +516,33 @@ mod refresh_tests {
 
         // Refresh must not be logged for undo.
         assert_eq!(storage.undo_service().get_all_transactions().unwrap().len(), undo_before);
+    }
+
+    #[test]
+    fn test_apply_updates_is_one_batch_and_logs_only_changes() {
+        let env = TestEnv::new();
+        let storage = &env.storage;
+        std::fs::create_dir_all("d").unwrap();
+        for i in 0..20 {
+            std::fs::write(format!("d/f{i}.txt"), format!("v{i}")).unwrap();
+        }
+        crate::commands::stage::stage(storage, "d".to_string()).unwrap();
+        assert_eq!(storage.index().get_all_staged_entries().unwrap().len(), 20);
+
+        // Staging the same directory again changes nothing and logs nothing.
+        let before = storage.undo_service().get_all_transactions().unwrap().len();
+        crate::commands::stage::stage(storage, "d".to_string()).unwrap();
+        assert_eq!(storage.undo_service().get_all_transactions().unwrap().len(), before);
+
+        // Removing a path that is not staged is a no-op; a deletion is staged.
+        std::fs::remove_file("d/f0.txt").unwrap();
+        storage
+            .index()
+            .apply_updates(vec![("missing.txt".to_string(), None)])
+            .unwrap();
+        crate::commands::stage::stage(storage, "d".to_string()).unwrap();
+        let entries = storage.index().get_all_staged_entries().unwrap();
+        assert_eq!(entries.len(), 19);
+        assert!(entries.iter().all(|(p, _)| p != "d/f0.txt"));
     }
 }

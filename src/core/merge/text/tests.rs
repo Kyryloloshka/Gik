@@ -80,3 +80,29 @@ fn test_merge_conflict_delete_vs_modify() {
         _ => panic!("Expected Conflict"),
     }
 }
+
+#[test]
+fn test_merge_binary_both_changed_is_conflict() {
+    let strategy = TextMergeStrategy;
+    let base: &[u8] = &[0x89, b'P', b'N', b'G', 0xff, 0x00];
+    let ours: &[u8] = &[0x89, b'P', b'N', b'G', 0xfe, 0x01];
+    let theirs: &[u8] = &[0x89, b'P', b'N', b'G', 0xfd, 0x02];
+    match strategy.merge(Some(base), ours, theirs) {
+        MergeResult::Conflict { ours: o, theirs: t, .. } => {
+            assert_eq!(o, ours);
+            assert_eq!(t, theirs);
+        }
+        MergeResult::Resolved(_) => panic!("binary change on both sides must not resolve silently"),
+    }
+}
+
+#[test]
+fn test_merge_binary_one_side_changed_takes_it() {
+    let strategy = TextMergeStrategy;
+    let base: &[u8] = &[0xff, 0x00, 0x01];
+    let theirs: &[u8] = &[0xff, 0x00, 0x02];
+    match strategy.merge(Some(base), base, theirs) {
+        MergeResult::Resolved(c) => assert_eq!(c, theirs),
+        _ => panic!("expected theirs"),
+    }
+}

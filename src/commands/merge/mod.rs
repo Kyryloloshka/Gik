@@ -352,17 +352,8 @@ impl BatchStager {
             );
             return Ok(());
         }
-        let metadata = fs::metadata(path)?;
-        let size = metadata.len();
-        let hash = crate::core::objects::hash_blob(&fs::File::open(path)?, size)?;
-        if !storage.objects().contains_object(&hash)? {
-            crate::core::objects::compress_blob(fs::File::open(path)?, size, &hash, storage)?;
-        }
-        let mtime = crate::core::utils::index_mtime(&metadata);
-        self.pending.push((
-            normalized,
-            Some(crate::core::models::IndexEntry { hash, size, mtime }),
-        ));
+        let entry = crate::core::workspace::prepare_index_entry(storage, Path::new(path))?;
+        self.pending.push((normalized, Some(entry)));
         Ok(())
     }
 
@@ -374,22 +365,7 @@ impl BatchStager {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let mut map: std::collections::HashMap<String, crate::core::models::IndexEntry> =
-            storage.index().get_all_staged_entries()?.into_iter().collect();
-        for (path, new_entry) in self.pending.drain(..) {
-            let old_entry = match &new_entry {
-                Some(e) => map.insert(path.clone(), e.clone()),
-                None => map.remove(&path),
-            };
-            if old_entry.is_some() || new_entry.is_some() {
-                storage.log_action(crate::core::models::UndoAction::UpdateIndex {
-                    path,
-                    old_entry,
-                    new_entry,
-                });
-            }
-        }
-        storage.index().set_index_entries(&map)?;
+        storage.index().apply_updates(self.pending.drain(..))?;
         storage.commit_batch(
             crate::core::models::CommandType::Merge,
             &format!("gik merge {}", target),
