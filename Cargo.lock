@@ -715,6 +715,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "similar",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-c-sharp",

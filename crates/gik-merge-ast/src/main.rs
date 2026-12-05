@@ -1,11 +1,6 @@
-pub mod languages;
-pub mod merger;
-pub mod parser;
-pub mod syntax;
-
 use clap::{Parser, Subcommand};
-use languages::Language;
-use merger::{merge_3way, MergeOutcome};
+use gik_merge_ast::languages::Language;
+use gik_merge_ast::merger::{merge_3way, MergeOutcome};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
@@ -41,7 +36,7 @@ struct AstMergeRequest {
     pub theirs: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Default)]
 struct AstMergeResponse {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -75,7 +70,10 @@ fn main() {
             Language::Json,
         ];
         for l in all_langs {
-            println!("  - {:<12} ({})", l.id(), l.name());
+            // JSON has no tree-sitter grammar; it is merged as a value tree via serde_json.
+            if l.ts_language().is_some() || l == Language::Json {
+                println!("  - {:<12} ({})", l.id(), l.name());
+            }
         }
         return;
     }
@@ -104,36 +102,27 @@ fn main() {
                 }
             };
 
-            let outcome = merge_3way(req.base.as_deref(), &req.ours, &req.theirs, target_lang);
-            match outcome {
-                MergeOutcome::Resolved(merged_content) => {
-                    let resp = AstMergeResponse {
-                        status: "resolved".to_string(),
-                        merged: Some(merged_content),
-                        ours: None,
-                        theirs: None,
-                        base: None,
-                        message: None,
-                    };
-                    emit_json(&resp);
-                }
-                MergeOutcome::Conflict {
-                    ours,
-                    theirs,
+            let resp = match merge_3way(req.base.as_deref(), &req.ours, &req.theirs, target_lang) {
+                MergeOutcome::Resolved(merged) => AstMergeResponse {
+                    status: "resolved".into(),
+                    merged: Some(merged),
+                    ..Default::default()
+                },
+                MergeOutcome::Conflict { merged_with_markers, ours, theirs, base, reason } => AstMergeResponse {
+                    status: "conflict".into(),
+                    merged: Some(merged_with_markers),
+                    ours: Some(ours),
+                    theirs: Some(theirs),
                     base,
-                    reason,
-                } => {
-                    let resp = AstMergeResponse {
-                        status: "conflict".to_string(),
-                        merged: None,
-                        ours: Some(ours),
-                        theirs: Some(theirs),
-                        base,
-                        message: Some(reason),
-                    };
-                    emit_json(&resp);
-                }
-            }
+                    message: Some(reason),
+                },
+                MergeOutcome::Unsupported(msg) => AstMergeResponse {
+                    status: "unsupported".into(),
+                    message: Some(msg),
+                    ..Default::default()
+                },
+            };
+            emit_json(&resp);
         }
         None => {
             println!("gik-merge-ast 0.1.0 - Gik AST syntax merge helper");
@@ -152,27 +141,19 @@ fn emit_json(resp: &AstMergeResponse) {
 }
 
 fn emit_error(msg: &str) {
-    let resp = AstMergeResponse {
-        status: "error".to_string(),
-        merged: None,
-        ours: None,
-        theirs: None,
-        base: None,
+    emit_json(&AstMergeResponse {
+        status: "error".into(),
         message: Some(msg.to_string()),
-    };
-    emit_json(&resp);
+        ..Default::default()
+    });
 }
 
 fn emit_unsupported(msg: &str) {
-    let resp = AstMergeResponse {
-        status: "unsupported".to_string(),
-        merged: None,
-        ours: None,
-        theirs: None,
-        base: None,
+    emit_json(&AstMergeResponse {
+        status: "unsupported".into(),
         message: Some(msg.to_string()),
-    };
-    emit_json(&resp);
+        ..Default::default()
+    });
 }
 
 #[cfg(test)]
@@ -212,7 +193,7 @@ fn added_in_theirs() {
                 assert!(merged.contains("fn added_in_ours()"));
                 assert!(merged.contains("fn added_in_theirs()"));
             }
-            MergeOutcome::Conflict { .. } => panic!("Expected clean AST merge"),
+            _ => panic!("Expected clean AST merge"),
         }
     }
 
@@ -243,7 +224,7 @@ fn main() {}
                 assert!(merged.contains("use std::sync::Arc;"));
                 assert!(merged.contains("use std::path::PathBuf;"));
             }
-            MergeOutcome::Conflict { .. } => panic!("Expected clean import merge"),
+            _ => panic!("Expected clean import merge"),
         }
     }
 
@@ -260,7 +241,7 @@ fn main() {}
                 assert!(merged.contains("\"license\": \"MIT\""));
                 assert!(merged.contains("\"version\": \"1.0.0\""));
             }
-            MergeOutcome::Conflict { .. } => panic!("Expected clean JSON merge"),
+            _ => panic!("Expected clean JSON merge"),
         }
     }
 }

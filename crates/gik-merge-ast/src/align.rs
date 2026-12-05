@@ -1,0 +1,114 @@
+//! Member alignment: deciding which members of base / ours / theirs are "the same".
+//!
+//! The syntax layer gives every member a `key`. Most keys are stable names
+//! (`function_item:foo`), but two kinds of keys are fragile:
+//!
+//! * **ordinal keys** (`expression_statement#3`) number unnamed siblings and
+//!   shift whenever a sibling is inserted before them;
+//! * **import keys** contain the full import text, so *editing* an import looks
+//!   like "delete one import + add another".
+//!
+//! [`align`] rewrites the keys (without touching the members) so that the
+//! merger's plain "same key = same member" matching does the right thing.
+//! Ours is the *pivot*: base and theirs are aligned to ours' keys.
+
+use crate::languages::Language;
+use crate::syntax::Member;
+use std::collections::HashSet;
+
+/// Per-version key lists, parallel to the member slices they were computed from.
+pub struct AlignedKeys {
+    pub base: Option<Vec<String>>,
+    pub ours: Vec<String>,
+    pub theirs: Vec<String>,
+}
+
+/// True for `kind#n` keys (a named key has `:` right after the kind).
+fn is_ordinal(m: &Member) -> bool {
+    m.key.strip_prefix(m.kind.as_str()).is_some_and(|rest| rest.starts_with('#'))
+}
+
+pub fn align(
+    base: Option<&[Member]>,
+    ours: &[Member],
+    theirs: &[Member],
+    lang: Language,
+) -> AlignedKeys {
+    let mut ours_keys: Vec<String> = ours.iter().map(|m| m.key.clone()).collect();
+    let mut base_keys = base.map(|b| align_ordinals(ours, b));
+    let mut theirs_keys = align_ordinals(ours, theirs);
+    if let (Some(b), Some(bk)) = (base, base_keys.as_ref()) {
+        pair_edited_imports(lang, b, bk, ours, &mut ours_keys, theirs, &mut theirs_keys);
+    }
+    AlignedKeys { base: base_keys.take(), ours: ours_keys, theirs: theirs_keys }
+}
+
+/// Heuristic for shifting ordinal keys. Returns the keys of `other` re-expressed
+/// in the key space of `reference`:
+///
+/// 1. an ordinal member whose fingerprint (and kind) occurs exactly once among
+///    the ordinal members on each side is the *same* member -> it takes the
+///    reference's key, whatever its own ordinal was;
+/// 2. a remaining ordinal member keeps its key if the reference has an
+///    unclaimed ordinal member with that key (an edited statement at the same
+///    ordinal position), otherwise a claimed key is made unique with a `!`
+///    suffix so it cannot match anything by accident.
+fn align_ordinals(reference: &[Member], other: &[Member]) -> Vec<String> {
+    let mut keys: Vec<String> = other.iter().map(|m| m.key.clone()).collect();
+    let ref_ord: Vec<&Member> = reference.iter().filter(|m| is_ordinal(m)).collect();
+    let oth_ord: Vec<usize> = (0..other.len()).filter(|&i| is_ordinal(&other[i])).collect();
+    let same = |a: &Member, b: &Member| a.kind == b.kind && a.fingerprint == b.fingerprint;
+
+    let mut claimed: HashSet<String> = HashSet::new();
+    let mut unmatched = Vec::new();
+    for &i in &oth_ord {
+        let m = &other[i];
+        let in_ref: Vec<&&Member> = ref_ord.iter().filter(|r| same(r, m)).collect();
+        let in_other = oth_ord.iter().filter(|&&j| same(&other[j], m)).count();
+        if in_ref.len() == 1 && in_other == 1 {
+            keys[i] = in_ref[0].key.clone();
+            claimed.insert(keys[i].clone());
+        } else {
+            unmatched.push(i);
+        }
+    }
+    for i in unmatched {
+        let key = &other[i].key;
+        let exists = ref_ord.iter().any(|r| &r.key == key);
+        if exists && !claimed.insert(key.clone()) {
+            keys[i] = format!("{key}!");
+        }
+    }
+    keys
+}
+
+/// Edited imports: base `use a::{b,c};` became `use a::{b,c,d};` on one side and
+/// `use a::{b,c,e};` on the other. Keyed by full text that is "removed on both
+/// sides + two different additions", which would silently produce two competing
+/// imports. We pair the i-th such removed import with the i-th import added only
+/// by ours and only by theirs and give them the same key, so the merger sees a
+/// both-modified member and reports a conflict instead of duplicating.
+fn pair_edited_imports(
+    lang: Language,
+    base: &[Member],
+    base_keys: &[String],
+    ours: &[Member],
+    ours_keys: &mut [String],
+    theirs: &[Member],
+    theirs_keys: &mut [String],
+) {
+    let is_import = |m: &Member| lang.import_kinds().contains(&m.kind.as_str());
+    let set = |keys: &[String]| keys.iter().cloned().collect::<HashSet<String>>();
+    let (bs, os, ts) = (set(base_keys), set(ours_keys), set(theirs_keys));
+
+    let removed = (0..base.len()).filter(|&i| is_import(&base[i]) && !os.contains(&base_keys[i]) && !ts.contains(&base_keys[i]));
+    let ours_new = (0..ours.len()).filter(|&i| is_import(&ours[i]) && !bs.contains(&ours_keys[i]) && !ts.contains(&ours_keys[i]));
+    let theirs_new = (0..theirs.len()).filter(|&i| is_import(&theirs[i]) && !bs.contains(&theirs_keys[i]) && !os.contains(&theirs_keys[i]));
+
+    let triples: Vec<(usize, usize, usize)> =
+        removed.zip(ours_new).zip(theirs_new).map(|((r, o), t)| (r, o, t)).collect();
+    for (r, o, t) in triples {
+        ours_keys[o] = base_keys[r].clone();
+        theirs_keys[t] = base_keys[r].clone();
+    }
+}
