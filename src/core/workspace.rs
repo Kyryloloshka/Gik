@@ -190,6 +190,32 @@ pub fn restore_workspace(storage: &Storage, target_commit: &Hash) -> Result<()> 
 
 use ignore::WalkBuilder;
 
+/// Writes refreshed stat info (mtime) for content-identical entries back to the
+/// index in a single transaction, like git's index refresh. Best effort: the
+/// refresh is only a cache, so failures are ignored. Not logged for undo since
+/// no content changes.
+fn refresh_index_entries(
+    storage: &Storage,
+    refreshed: Vec<(String, crate::core::models::IndexEntry)>,
+) {
+    let Ok(current) = storage.index().get_all_staged_entries() else {
+        return;
+    };
+    let mut map: HashMap<String, crate::core::models::IndexEntry> = current.into_iter().collect();
+    let mut changed = false;
+    for (path, new_entry) in refreshed {
+        if let Some(e) = map.get_mut(&path) {
+            if e.hash == new_entry.hash && e.size == new_entry.size && e.mtime != new_entry.mtime {
+                e.mtime = new_entry.mtime;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let _ = storage.index().set_index_entries(&map);
+    }
+}
+
 fn get_disk_state(storage: &Storage) -> Result<HashMap<String, Hash>> {
     let mut disk_files = HashMap::new();
     let root = std::env::current_dir()?;
@@ -203,11 +229,14 @@ fn get_disk_state(storage: &Storage) -> Result<HashMap<String, Hash>> {
     let builder = build_walker(&root);
 
     let (tx, rx) = std::sync::mpsc::channel();
+    let (refresh_tx, refresh_rx) =
+        std::sync::mpsc::channel::<(String, crate::core::models::IndexEntry)>();
     let index_entries = std::sync::Arc::new(index_entries);
     let root_arc = std::sync::Arc::new(root.clone());
 
     builder.build_parallel().run(|| {
         let tx = tx.clone();
+        let refresh_tx = refresh_tx.clone();
         let index_entries = index_entries.clone();
         let root = root_arc.clone();
 
@@ -251,6 +280,23 @@ fn get_disk_state(storage: &Storage) -> Result<HashMap<String, Hash>> {
 
                 if let Ok(file) = std::fs::File::open(path) {
                     if let Ok(hash) = crate::core::objects::hash_file(&file, size) {
+                        // Stat mismatch but identical content (e.g. a smudged racy
+                        // entry): remember it so the index can be refreshed.
+                        if let Some(cached) = index_entries.get(normalized_path.as_ref()) {
+                            if cached.hash == hash && cached.size == size {
+                                let new_mtime = crate::core::utils::index_mtime(&metadata);
+                                if new_mtime != cached.mtime {
+                                    let _ = refresh_tx.send((
+                                        normalized_path.to_string(),
+                                        crate::core::models::IndexEntry {
+                                            hash: hash.clone(),
+                                            size,
+                                            mtime: new_mtime,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
                         let _ = tx.send((normalized_path.into_owned(), hash));
                     }
                 }
@@ -261,9 +307,15 @@ fn get_disk_state(storage: &Storage) -> Result<HashMap<String, Hash>> {
     });
 
     drop(tx);
+    drop(refresh_tx);
 
     for (path, hash) in rx {
         disk_files.insert(path, hash);
+    }
+
+    let refreshed: Vec<_> = refresh_rx.into_iter().collect();
+    if !refreshed.is_empty() {
+        refresh_index_entries(storage, refreshed);
     }
 
     Ok(disk_files)
@@ -418,4 +470,47 @@ fn build_walker(root: &std::path::Path) -> WalkBuilder {
     });
 
     builder
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::commands::test_utils::TestEnv;
+
+    #[test]
+    fn test_get_status_refreshes_smudged_entries_once() {
+        let env = TestEnv::new();
+        let storage = &env.storage;
+
+        std::fs::write("a.txt", "hello").unwrap();
+        crate::commands::stage::stage(storage, "a.txt".to_string()).unwrap();
+
+        // Let the file's mtime fall out of the "racy" current second.
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+
+        // Simulate a smudged (racy) entry: correct hash/size, mtime 0.
+        let mut entries: HashMap<String, crate::core::models::IndexEntry> = storage
+            .index()
+            .get_all_staged_entries()
+            .unwrap()
+            .into_iter()
+            .collect();
+        entries.get_mut("a.txt").unwrap().mtime = 0;
+        storage.index().set_index_entries(&entries).unwrap();
+        let undo_before = storage.undo_service().get_all_transactions().unwrap().len();
+
+        let _ = get_status(storage).unwrap();
+        let refreshed = storage.index().get_staged_entry("a.txt").unwrap().unwrap();
+        assert_ne!(refreshed.mtime, 0, "entry must be refreshed after first status");
+        assert_eq!(refreshed.size, 5);
+
+        // Second call keeps it stable and still reports a clean tree.
+        let status = get_status(storage).unwrap();
+        assert!(status.unstaged.is_empty());
+        let again = storage.index().get_staged_entry("a.txt").unwrap().unwrap();
+        assert_eq!(again.mtime, refreshed.mtime);
+
+        // Refresh must not be logged for undo.
+        assert_eq!(storage.undo_service().get_all_transactions().unwrap().len(), undo_before);
+    }
 }

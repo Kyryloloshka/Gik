@@ -1,11 +1,11 @@
 use crate::core::merge::strategy::MergeResult;
 use crate::core::mods::{
-    find_language_by_path, find_mod_binary, is_language_enabled_for_path, MERGE_AST_MOD_NAME,
+    find_language_by_path, find_mod_binary_cached, is_language_enabled_for_path, MERGE_AST_MOD_NAME,
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -17,26 +17,25 @@ fn run_with_timeout(child: &mut Child, input: Vec<u8>, timeout: Duration) -> Opt
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(&input);
     });
+    let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
-        buf
+        let _ = tx.send(buf);
     });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
+    // The reader finishes when the child closes stdout (normally on exit).
+    let out = match rx.recv_timeout(timeout) {
+        Ok(buf) => Some(buf),
+        Err(_) => {
+            let _ = child.kill();
+            None
         }
     };
+    let status = child.wait().ok();
     // Pipes close once the child is gone, so both threads finish.
     let _ = writer.join();
-    let out = reader.join().ok()?;
+    let _ = reader.join();
+    let out = out?;
     status.filter(|s| s.success()).map(|_| out)
 }
 
@@ -86,7 +85,7 @@ pub fn try_ast_merge(
     }
 
     // 2. Check if the merge-ast helper binary is installed
-    let bin_path = find_mod_binary(MERGE_AST_MOD_NAME)?;
+    let bin_path = find_mod_binary_cached(MERGE_AST_MOD_NAME)?;
 
     // 3. Convert contents to UTF-8 (AST merge only operates on valid text)
     let ours_str = std::str::from_utf8(ours).ok()?.to_string();

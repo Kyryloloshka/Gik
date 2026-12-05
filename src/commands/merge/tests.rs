@@ -169,6 +169,44 @@ fn b() {}
     }
 
     #[test]
+    fn test_merge_scale_theirs_adds_many_files() {
+        let env = TestEnv::new();
+        let storage = &env.storage;
+
+        fs::write("base.txt", "base").unwrap();
+        crate::commands::stage::stage(storage, "base.txt".to_string()).unwrap();
+        commit::commit(storage, "c1".to_string(), false, None).unwrap();
+
+        branch::branch(storage, Some("feature".to_string()), false).unwrap();
+
+        fs::write("main_only.txt", "main").unwrap();
+        crate::commands::stage::stage(storage, "main_only.txt".to_string()).unwrap();
+        commit::commit(storage, "c2".to_string(), false, None).unwrap();
+
+        checkout::checkout(storage, "feature", false).unwrap();
+        fs::create_dir_all("many").unwrap();
+        for i in 0..300 {
+            fs::write(format!("many/f{i}.txt"), format!("content {i}")).unwrap();
+        }
+        crate::commands::stage::stage(storage, ".".to_string()).unwrap();
+        commit::commit(storage, "c3".to_string(), false, None).unwrap();
+
+        checkout::checkout(storage, "main", false).unwrap();
+        let start = std::time::Instant::now();
+        merge::merge(storage, "feature").unwrap();
+        eprintln!("SCALE_MERGE_MS={}", start.elapsed().as_millis());
+
+        assert!(storage.session().get_merge_head().unwrap().is_none());
+        let head = storage.commits().get_current_head().unwrap().unwrap();
+        let meta = storage.commits().get_commit_meta(&head).unwrap().unwrap();
+        let files = crate::core::objects::get_commit_tree_files(storage, &meta.tree_hash).unwrap();
+        for i in 0..300 {
+            assert!(files.contains_key(&format!("many/f{i}.txt")));
+        }
+        assert!(files.contains_key("main_only.txt"));
+    }
+
+    #[test]
     fn test_has_conflict_markers() {
         use crate::commands::merge::has_conflict_markers as h;
         assert!(h("a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> feature\n"));

@@ -172,6 +172,30 @@ pub fn find_mod_binary(mod_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Like `find_mod_binary`, but resolved once per process (per value of the
+/// `GIK_MERGE_AST_BIN` override) instead of stat-ing candidate paths for every
+/// merged file.
+pub fn find_mod_binary_cached(mod_name: &str) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+    type Slot = Option<(Option<OsString>, Option<PathBuf>)>;
+    static CACHE: Mutex<Slot> = Mutex::new(None);
+
+    if mod_name != MERGE_AST_MOD_NAME {
+        return find_mod_binary(mod_name);
+    }
+    let key = std::env::var_os("GIK_MERGE_AST_BIN");
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, v)) = guard.as_ref() {
+        if *k == key {
+            return v.clone();
+        }
+    }
+    let found = find_mod_binary(mod_name);
+    *guard = Some((key, found.clone()));
+    found
+}
+
 pub fn is_merge_ast_installed() -> bool {
     find_mod_binary(MERGE_AST_MOD_NAME).is_some()
 }
@@ -275,10 +299,12 @@ pub fn is_language_enabled_for_path(path: &str) -> bool {
         None => return false,
     };
 
-    if let Ok(enabled) = get_enabled_languages() {
-        enabled.contains(lang.id)
-    } else {
-        true
+    // The enabled set is read once per process (languages.json is only
+    // changed by `gik mod` commands, which don't merge in the same process).
+    static ENABLED: std::sync::OnceLock<Option<HashSet<String>>> = std::sync::OnceLock::new();
+    match ENABLED.get_or_init(|| get_enabled_languages().ok()) {
+        Some(enabled) => enabled.contains(lang.id),
+        None => true,
     }
 }
 

@@ -81,20 +81,22 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
     // Set MERGE_HEAD early so if they abort/Ctrl+C, the state is remembered.
     storage.session().set_merge_head(&full_hash)?;
 
+    let mut stager = BatchStager::new();
+    let loop_result: Result<()> = (|| {
     for (path, action) in actions {
         match action {
             MergeAction::KeepOurs => {}
             MergeAction::TakeTheirs(hash) => {
                 println!("Updating {}", path);
                 write_blob_to_disk(storage, &hash, &path)?;
-                crate::commands::stage::stage(storage, path)?;
+                stager.stage(storage, &path)?;
             }
             MergeAction::DeleteOurs => {
                 println!("Removing {}", path);
                 if Path::new(&path).exists() {
                     fs::remove_file(&path)?;
                 }
-                storage.index().unstage_file(&path)?;
+                stager.unstage(path);
             }
             MergeAction::Merge { base, ours, theirs } => {
                 let base_content = if let Some(h) = base {
@@ -163,7 +165,7 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
                             println!("Auto-merged {}", path);
                         }
                         write_content_to_disk(&content, &path)?;
-                        crate::commands::stage::stage(storage, path)?;
+                        stager.stage(storage, &path)?;
                     }
                     MergeResult::Conflict { ours, theirs, .. } => {
                         conflicts_exist = true;
@@ -216,25 +218,25 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
                         match selection {
                             0 => {
                                 write_content_to_disk(&ours, &path)?;
-                                crate::commands::stage::stage(storage, path)?;
+                                stager.stage(storage, &path)?;
                             }
                             1 => {
                                 write_content_to_disk(&theirs, &path)?;
-                                crate::commands::stage::stage(storage, path)?;
+                                stager.stage(storage, &path)?;
                             }
                             2 => {
                                 let mut combined = ours.clone();
                                 combined.extend_from_slice(b"\n");
                                 combined.extend_from_slice(&theirs);
                                 write_content_to_disk(&combined, &path)?;
-                                crate::commands::stage::stage(storage, path)?;
+                                stager.stage(storage, &path)?;
                             }
                             3 => {
                                 let mut combined = theirs.clone();
                                 combined.extend_from_slice(b"\n");
                                 combined.extend_from_slice(&ours);
                                 write_content_to_disk(&combined, &path)?;
-                                crate::commands::stage::stage(storage, path)?;
+                                stager.stage(storage, &path)?;
                             }
                             4 => {
                                 let combined = conflict_file_content(
@@ -251,7 +253,7 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
                                 let mut input = String::new();
                                 std::io::stdin().read_line(&mut input).unwrap();
 
-                                crate::commands::stage::stage(storage, path)?;
+                                stager.stage(storage, &path)?;
                             }
                             5 => {
                                 resolve_all_manually = true;
@@ -277,6 +279,13 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
             }
         }
     }
+    Ok(())
+    })();
+
+    // Always apply what was staged so far (even on abort/error), in one batch.
+    let flush_result = stager.flush(storage, target);
+    loop_result?;
+    flush_result?;
 
     if resolve_all_manually {
         println!("All remaining conflicts have markers written.");
@@ -315,6 +324,78 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
     )?;
 
     Ok(())
+}
+
+/// Collects index updates made during a merge and applies them in a single
+/// index transaction and a single undo batch.
+struct BatchStager {
+    matcher: crate::core::ignore::IgnoreMatcher,
+    pending: Vec<(String, Option<crate::core::models::IndexEntry>)>,
+}
+
+impl BatchStager {
+    fn new() -> Self {
+        Self {
+            matcher: crate::core::ignore::IgnoreMatcher::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Equivalent of `gik stage <path>` for a single file, deferred to `flush`.
+    fn stage(&mut self, storage: &Storage, path: &str) -> Result<()> {
+        let normalized = path.replace('\\', "/");
+        if self.matcher.is_ignored(&normalized) {
+            println!(
+                "Path '{}' is ignored by {}",
+                path,
+                crate::config::IGNORE_FILE_NAME
+            );
+            return Ok(());
+        }
+        let metadata = fs::metadata(path)?;
+        let size = metadata.len();
+        let hash = crate::core::objects::hash_blob(&fs::File::open(path)?, size)?;
+        if !storage.objects().contains_object(&hash)? {
+            crate::core::objects::compress_blob(fs::File::open(path)?, size, &hash, storage)?;
+        }
+        let mtime = crate::core::utils::index_mtime(&metadata);
+        self.pending.push((
+            normalized,
+            Some(crate::core::models::IndexEntry { hash, size, mtime }),
+        ));
+        Ok(())
+    }
+
+    fn unstage(&mut self, path: String) {
+        self.pending.push((path.replace('\\', "/"), None));
+    }
+
+    fn flush(&mut self, storage: &Storage, target: &str) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut map: std::collections::HashMap<String, crate::core::models::IndexEntry> =
+            storage.index().get_all_staged_entries()?.into_iter().collect();
+        for (path, new_entry) in self.pending.drain(..) {
+            let old_entry = match &new_entry {
+                Some(e) => map.insert(path.clone(), e.clone()),
+                None => map.remove(&path),
+            };
+            if old_entry.is_some() || new_entry.is_some() {
+                storage.log_action(crate::core::models::UndoAction::UpdateIndex {
+                    path,
+                    old_entry,
+                    new_entry,
+                });
+            }
+        }
+        storage.index().set_index_entries(&map)?;
+        storage.commit_batch(
+            crate::core::models::CommandType::Merge,
+            &format!("gik merge {}", target),
+        )?;
+        Ok(())
+    }
 }
 
 /// True if some line starts with `<<<<<<< `, a later line is exactly `=======`
