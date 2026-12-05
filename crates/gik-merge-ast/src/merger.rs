@@ -6,7 +6,7 @@
 use crate::align::align;
 use crate::languages::Language;
 use crate::syntax::{has_errors, parse, Container, ContainerMember, Member, SyntaxDoc};
-use crate::textmerge::{diff3, render_conflict};
+use crate::textmerge::{diff3, render_conflict, render_conflict_eol};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -245,7 +245,9 @@ fn merge_container(
                 };
                 let (head, indent) = sep.split_at(sep.len() - indent_len);
                 out.push_str(head);
-                out.push_str(&render_conflict(indent, ours, base.as_deref(), theirs));
+                let crlf = sep.contains("\r\n") || ours.contains("\r\n");
+                let eol = if crlf { "\r\n" } else { "\n" };
+                out.push_str(&render_conflict_eol(eol, indent, ours, base.as_deref(), theirs));
             }
             None => out.push_str(&sep),
         }
@@ -458,8 +460,11 @@ fn merge_container_member(
 }
 
 fn json_conflict(base: Option<&str>, ours: &str, theirs: &str, reason: String) -> MergeOutcome {
+    let eol = if ours.contains("\r\n") { "\r\n" } else { "\n" };
+    let trim = |s: &str| s.trim_end_matches(['\n', '\r']).to_string();
+    let rendered = render_conflict_eol(eol, "", &trim(ours), base.map(trim).as_deref(), &trim(theirs));
     MergeOutcome::Conflict {
-        merged_with_markers: crate::textmerge::render_conflict("", ours.trim_end_matches('\n'), base.map(|b| b.trim_end_matches('\n')), theirs.trim_end_matches('\n')) + "\n",
+        merged_with_markers: rendered + eol,
         ours: ours.to_string(),
         theirs: theirs.to_string(),
         base: base.map(str::to_string),
@@ -467,22 +472,64 @@ fn json_conflict(base: Option<&str>, ours: &str, theirs: &str, reason: String) -
     }
 }
 
+/// Indentation unit of the first indented line (a tab or N spaces); 2 spaces by default.
+fn detect_json_indent(src: &str) -> Vec<u8> {
+    for line in src.lines() {
+        if line.starts_with('\t') {
+            return b"\t".to_vec();
+        }
+        let n = line.len() - line.trim_start_matches(' ').len();
+        if n > 0 && n < line.len() {
+            return vec![b' '; n];
+        }
+    }
+    b"  ".to_vec()
+}
+
+/// Serializes `value` with ours' indentation, line ending and trailing newline.
+fn format_json_like(value: &Value, ours: &str) -> Option<String> {
+    use serde::Serialize;
+    let indent = detect_json_indent(ours);
+    let mut buf = Vec::new();
+    let fmt = serde_json::ser::PrettyFormatter::with_indent(&indent);
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+    value.serialize(&mut ser).ok()?;
+    let mut text = String::from_utf8(buf).ok()?;
+    if ours.ends_with('\n') {
+        text.push('\n');
+    }
+    if ours.contains("\r\n") {
+        text = text.replace('\n', "\r\n");
+    }
+    Some(text)
+}
+
 fn merge_json(base: Option<&str>, ours: &str, theirs: &str) -> MergeOutcome {
-    let parsed_ours: Value = match serde_json::from_str(ours) {
-        Ok(v) => v,
-        Err(e) => return json_conflict(base, ours, theirs, format!("Failed to parse JSON in ours: {}", e)),
+    let parse_json = |src: &str, role: &str| {
+        serde_json::from_str::<Value>(src)
+            .map_err(|e| MergeOutcome::Unsupported(format!("Failed to parse JSON in {role}: {e}")))
     };
-    let parsed_theirs: Value = match serde_json::from_str(theirs) {
+    let parsed_ours = match parse_json(ours, "ours") {
         Ok(v) => v,
-        Err(e) => return json_conflict(base, ours, theirs, format!("Failed to parse JSON in theirs: {}", e)),
+        Err(o) => return o,
     };
-    let parsed_base: Option<Value> = base.and_then(|b| serde_json::from_str(b).ok());
+    let parsed_theirs = match parse_json(theirs, "theirs") {
+        Ok(v) => v,
+        Err(o) => return o,
+    };
+    let parsed_base = match base {
+        Some(b) => match parse_json(b, "base") {
+            Ok(v) => Some(v),
+            Err(o) => return o,
+        },
+        None => None,
+    };
 
     match merge_json_values(parsed_base.as_ref(), &parsed_ours, &parsed_theirs) {
-        Ok(merged_val) => {
-            let formatted = serde_json::to_string_pretty(&merged_val).unwrap_or_default() + "\n";
-            MergeOutcome::Resolved(formatted)
-        }
+        Ok(merged_val) => match format_json_like(&merged_val, ours) {
+            Some(text) => MergeOutcome::Resolved(text),
+            None => MergeOutcome::Unsupported("cannot serialize merged JSON".into()),
+        },
         Err(conflict_msg) => json_conflict(base, ours, theirs, conflict_msg),
     }
 }
@@ -508,10 +555,14 @@ fn merge_json_values(base: Option<&Value>, ours: &Value, theirs: &Value) -> Resu
             };
 
             let mut merged_map = serde_json::Map::new();
-            let mut all_keys: HashSet<String> = ours_map.keys().cloned().collect();
-            all_keys.extend(theirs_map.keys().cloned());
-            if let Some(bm) = base_map {
-                all_keys.extend(bm.keys().cloned());
+            // Ours' key order first, then new theirs keys, then base-only keys.
+            let mut all_keys: Vec<String> = ours_map.keys().cloned().collect();
+            let mut seen: HashSet<String> = all_keys.iter().cloned().collect();
+            let extra = theirs_map.keys().chain(base_map.iter().flat_map(|bm| bm.keys()));
+            for k in extra {
+                if seen.insert(k.clone()) {
+                    all_keys.push(k.clone());
+                }
             }
 
             for key in all_keys {

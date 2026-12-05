@@ -268,3 +268,62 @@ fn deep_nesting_does_not_overflow_stack() {
     // Either resolved or unsupported is fine; it just must not crash.
     assert!(matches!(out, MergeOutcome::Resolved(_) | MergeOutcome::Unsupported(_)));
 }
+
+#[test]
+fn json_keeps_key_order_indent_and_newline() {
+    let base = "{\n    \"scripts\": {\"a\": 1},\n    \"dependencies\": {\"x\": 1}\n}\n";
+    let ours = "{\n    \"scripts\": {\"a\": 1},\n    \"dependencies\": {\"x\": 2}\n}\n";
+    let theirs = "{\n    \"dependencies\": {\"x\": 1},\n    \"scripts\": {\"a\": 1},\n    \"name\": \"n\"\n}\n";
+    let merged = resolved(base, ours, theirs, Language::Json);
+    assert!(pos(&merged, "\"scripts\"") < pos(&merged, "\"dependencies\""));
+    assert!(pos(&merged, "\"dependencies\"") < pos(&merged, "\"name\""));
+    assert!(merged.contains("\n    \"dependencies\""), "4-space indent: {merged}");
+    assert!(merged.contains("\"x\": 2"));
+    assert!(merged.ends_with("}\n"));
+}
+
+#[test]
+fn json_keeps_tabs_and_missing_trailing_newline() {
+    let base = "{\n\t\"a\": 1\n}";
+    let theirs = "{\n\t\"a\": 1,\n\t\"b\": 2\n}\n";
+    assert_eq!(resolved(base, base, theirs, Language::Json), "{\n\t\"a\": 1,\n\t\"b\": 2\n}");
+}
+
+#[test]
+fn json_keeps_crlf() {
+    let base = "{\r\n  \"a\": 1\r\n}\r\n";
+    let theirs = "{\r\n  \"a\": 1,\r\n  \"b\": 2\r\n}\r\n";
+    assert_eq!(resolved(base, base, theirs, Language::Json), theirs);
+}
+
+#[test]
+fn json_unparseable_side_is_unsupported() {
+    let ok = "{\"a\": 1}\n";
+    let jsonc = "{\n  // c\n  \"a\": 1\n}\n";
+    for (b, o, t) in [(ok, jsonc, ok), (ok, ok, jsonc), (jsonc, ok, ok)] {
+        assert!(matches!(
+            merge_3way(Some(b), o, t, Language::Json),
+            MergeOutcome::Unsupported(_)
+        ));
+    }
+}
+
+#[test]
+fn json_conflict_uses_crlf_markers() {
+    let base = "{\r\n  \"a\": 1\r\n}\r\n";
+    let ours = "{\r\n  \"a\": 2\r\n}\r\n";
+    let theirs = "{\r\n  \"a\": 3\r\n}\r\n";
+    let (m, _) = conflict(base, ours, theirs, Language::Json);
+    assert!(m.starts_with("<<<<<<< ours\r\n"));
+    assert!(!m.replace("\r\n", "").contains('\n'));
+}
+
+#[test]
+fn rust_conflict_markers_use_crlf() {
+    let base = "fn x() {\r\n    1\r\n}\r\n";
+    let ours = "fn x() {\r\n    2\r\n}\r\n";
+    let theirs = "fn x() {\r\n    3\r\n}\r\n";
+    let (m, _) = conflict(base, ours, theirs, Language::Rust);
+    assert!(m.contains("<<<<<<< ours\r\n"), "{m:?}");
+    assert!(!m.replace("\r\n", "").contains('\n'), "{m:?}");
+}

@@ -3,8 +3,42 @@ use crate::core::mods::{
     find_language_by_path, find_mod_binary, is_language_enabled_for_path, MERGE_AST_MOD_NAME,
 };
 use serde::{Deserialize, Serialize};
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Feeds `input` to the child and collects its stdout, killing the child and
+/// returning `None` if it does not finish in time or exits unsuccessfully.
+fn run_with_timeout(child: &mut Child, input: Vec<u8>, timeout: Duration) -> Option<Vec<u8>> {
+    let mut stdin = child.stdin.take()?;
+    let mut stdout = child.stdout.take()?;
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    // Pipes close once the child is gone, so both threads finish.
+    let _ = writer.join();
+    let out = reader.join().ok()?;
+    status.filter(|s| s.success()).map(|_| out)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AstMergeRequest {
@@ -83,16 +117,9 @@ pub fn try_ast_merge(
         .spawn()
         .ok()?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&req_json);
-    }
+    let stdout_bytes = run_with_timeout(&mut child, req_json, HELPER_TIMEOUT)?;
 
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-
-    let resp: AstMergeResponse = serde_json::from_slice(&output.stdout).ok()?;
+    let resp: AstMergeResponse = serde_json::from_slice(&stdout_bytes).ok()?;
     match resp.status.as_str() {
         "resolved" => {
             let merged_content = resp.merged?.into_bytes();

@@ -293,7 +293,7 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
     let status = crate::core::workspace::get_status(storage)?;
     for (path, _) in status.unstaged.iter().chain(status.staged.iter()) {
         if let Ok(content) = std::fs::read_to_string(path) {
-            if content.contains("<<<<<<< HEAD") && content.contains("=======") {
+            if has_conflict_markers(&content) {
                 println!("Warning: File {} still contains conflict markers.", path);
                 println!(
                     "Auto-commit aborted. Please resolve conflicts and run `gik merge --continue`."
@@ -317,12 +317,28 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
     Ok(())
 }
 
+/// True if some line starts with `<<<<<<< `, a later line is exactly `=======`
+/// and a still later line starts with `>>>>>>> ` (works for HEAD- and ours-style markers).
+fn has_conflict_markers(content: &str) -> bool {
+    let mut stage = 0;
+    for line in content.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        match stage {
+            0 if line.starts_with("<<<<<<< ") => stage = 1,
+            1 if line == "=======" => stage = 2,
+            2 if line.starts_with(">>>>>>> ") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn continue_merge(storage: &Storage) -> Result<()> {
     if let Some(merge_head) = storage.session().get_merge_head()? {
         let status = crate::core::workspace::get_status(storage)?;
         for (path, _) in status.unstaged.iter().chain(status.staged.iter()) {
             if let Ok(content) = std::fs::read_to_string(path) {
-                if content.contains("<<<<<<< HEAD") && content.contains("=======") {
+                if has_conflict_markers(&content) {
                     return Err(crate::error::GikError::Validation(format!(
                         "Cannot continue merge. File {} still contains conflict markers.",
                         path

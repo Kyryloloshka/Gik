@@ -167,4 +167,16 @@ fn b() {}
         assert!(merged.contains("fn c()"), "{merged}");
         assert!(!merged.contains("<<<<<<<"), "{merged}");
     }
+
+    #[test]
+    fn test_has_conflict_markers() {
+        use crate::commands::merge::has_conflict_markers as h;
+        assert!(h("a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> feature\n"));
+        assert!(h("<<<<<<< ours\nx\n||||||| base\n=======\ny\n>>>>>>> theirs"));
+        assert!(h("<<<<<<< ours\r\nx\r\n=======\r\ny\r\n>>>>>>> theirs\r\n"));
+        assert!(!h("title\n=======\nbody\n"));
+        assert!(!h("<<<<<<< HEAD\nx\n=======\ny\n"));
+        assert!(!h("let s = \"<<<<<<< HEAD ======= \";\n"));
+        assert!(!h("x\n=======\n<<<<<<< a\n>>>>>>> b\n"));
+    }
 }

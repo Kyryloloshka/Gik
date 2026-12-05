@@ -151,20 +151,36 @@ fn diff3_terminated(base: &str, ours: &str, theirs: &str) -> Result<String, ()> 
 /// later lines already carry their indentation). The base section is omitted
 /// when there is no base; an empty side (deleted member) prints no content line.
 pub fn render_conflict(indent: &str, ours: &str, base: Option<&str>, theirs: &str) -> String {
-    let mut out = String::from("<<<<<<< ours\n");
+    let crlf = ours.contains("\r\n")
+        || theirs.contains("\r\n")
+        || base.is_some_and(|b| b.contains("\r\n"));
+    render_conflict_eol(if crlf { "\r\n" } else { "\n" }, indent, ours, base, theirs)
+}
+
+/// Like [`render_conflict`] with an explicit line ending for markers and joins.
+pub fn render_conflict_eol(
+    eol: &str,
+    indent: &str,
+    ours: &str,
+    base: Option<&str>,
+    theirs: &str,
+) -> String {
+    let mut out = format!("<<<<<<< ours{eol}");
     let section = |out: &mut String, text: &str| {
         if !text.is_empty() {
             out.push_str(indent);
             out.push_str(text);
-            out.push('\n');
+            out.push_str(eol);
         }
     };
     section(&mut out, ours);
     if let Some(b) = base {
-        out.push_str("||||||| base\n");
+        out.push_str("||||||| base");
+        out.push_str(eol);
         section(&mut out, b);
     }
-    out.push_str("=======\n");
+    out.push_str("=======");
+    out.push_str(eol);
     section(&mut out, theirs);
     out.push_str(">>>>>>> theirs");
     out
@@ -243,5 +259,14 @@ mod tests {
         assert_eq!(s, "<<<<<<< ours\n  o\n||||||| base\n  b\n=======\n  t\n>>>>>>> theirs");
         let s = render_conflict("", "o", None, "");
         assert_eq!(s, "<<<<<<< ours\no\n=======\n>>>>>>> theirs");
+    }
+
+    #[test]
+    fn conflict_block_crlf() {
+        let s = render_conflict("", "o1\r\no2", Some("b"), "t");
+        assert_eq!(
+            s,
+            "<<<<<<< ours\r\no1\r\no2\r\n||||||| base\r\nb\r\n=======\r\nt\r\n>>>>>>> theirs"
+        );
     }
 }
