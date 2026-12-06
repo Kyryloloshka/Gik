@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "gik"
-version = "0.3.38"
+version = "0.3.39"
 dependencies = [
  "base64",
  "bincode",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "gik-merge-ast"
-version = "0.3.38"
+version = "0.3.39"
 dependencies = [
  "clap",
  "serde",
