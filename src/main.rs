@@ -45,8 +45,8 @@ fn run_cli() -> Result<()> {
         } => {
             commands::clone::clone(&url, directory, branch)?;
         }
-        Commands::Update => {
-            commands::update()?;
+        Commands::Update { force } => {
+            commands::update(force)?;
         }
         Commands::Mod { action } => {
             commands::mod_cmd(action)?;
@@ -150,7 +150,7 @@ fn run_cli() -> Result<()> {
                 Commands::Show { target } => {
                     commands::show(&storage, &target)?;
                 }
-                Commands::Init | Commands::Update | Commands::Clone { .. } | Commands::Mod { .. } => unreachable!(),
+                Commands::Init | Commands::Update { .. } | Commands::Clone { .. } | Commands::Mod { .. } => unreachable!(),
             }
         }
     }

@@ -111,7 +111,11 @@ pub enum Commands {
         staged: bool,
     },
     /// Update Gik to the latest version
-    Update,
+    Update {
+        /// Reinstall the latest release even if it is not newer (repairs an install)
+        #[arg(long)]
+        force: bool,
+    },
     /// Restore the repository to a previous state
     Checkout {
         /// The commit hash to checkout

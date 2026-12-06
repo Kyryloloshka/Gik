@@ -10,6 +10,7 @@ pub mod mods;
 pub mod network;
 pub mod objects;
 pub mod pack;
+pub mod release_assets;
 pub mod storage;
 pub mod utils;
 pub mod workspace;
