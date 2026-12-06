@@ -1,0 +1,106 @@
+name: Verify release
+
+# After a tag's Release run publishes, check the published release the way
+# users get it: download gik's archive by name, run it, reinstall it through
+# `gik update --force`, install the merge-ast mod from the release and do an
+# AST merge. Can also be run by hand for any tag.
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to verify (e.g. v0.3.40)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    name: verify (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+    steps:
+      - name: Download and check gik archive
+        run: |
+          set -euo pipefail
+          asset="gik-${{ matrix.target }}.${{ matrix.ext }}"
+          mkdir -p dl && cd dl
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p "$asset" -p "$asset.sha256"
+          want=$(cut -d' ' -f1 "$asset.sha256")
+          got=$(sha256sum "$asset" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 "$asset" | cut -d' ' -f1)
+          [ "$want" = "$got" ] || { echo "checksum mismatch"; exit 1; }
+          mkdir -p ../bin
+          if [ "${{ matrix.ext }}" = zip ]; then unzip -q "$asset" -d ../bin; else tar -xzf "$asset" -C ../bin; fi
+          gik=$(find "$PWD/../bin" -type f \( -name gik -o -name gik.exe \) | head -1)
+          echo "GIK=$gik" >> "$GITHUB_ENV"
+
+      - name: Version matches tag
+        run: |
+          "$GIK" --version
+          "$GIK" --version | grep -qx "gik ${TAG#v}"
+
+      - name: Self-update (reinstall latest)
+        run: |
+          set -euo pipefail
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          echo y | "$GIK" update --force
+          "$GIK" --version | grep -qx "gik ${latest#v}"
+
+      - name: Install merge-ast mod from the release
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          "$GIK" mod install merge-ast
+          "$GIK" mod list
+          helper="$HOME/.gik/mods/bin/gik-merge-ast"
+          [ -f "$helper" ] || helper="$helper.exe"
+          "$helper" --version
+
+      - name: AST merge with the released binaries
+        run: |
+          set -euo pipefail
+          repo="$RUNNER_TEMP/repo" && mkdir -p "$repo" && cd "$repo"
+          "$GIK" init
+          "$GIK" config user.name "Release Check"
+          "$GIK" config user.email "check@example.com"
+          printf 'fn a() {}\n' > lib.rs
+          "$GIK" stage lib.rs && "$GIK" commit -m base
+          "$GIK" branch feature
+          printf 'fn a() {}\n\nfn c() {}\n' > lib.rs
+          "$GIK" stage lib.rs && "$GIK" commit -m "add c"
+          "$GIK" checkout feature
+          printf 'fn a() {}\n\nfn b() {}\n' > lib.rs
+          "$GIK" stage lib.rs && "$GIK" commit -m "add b"
+          "$GIK" checkout main
+          "$GIK" merge feature | tee merge.log
+          grep -q "AST syntax merge" merge.log
+          cat lib.rs
+          ! grep -q '<<<<<<<' lib.rs
+          grep -q 'fn b()' lib.rs && grep -q 'fn c()' lib.rs
