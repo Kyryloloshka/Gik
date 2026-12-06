@@ -477,7 +477,7 @@ fn build_walker(root: &std::path::Path) -> WalkBuilder {
 }
 
 #[cfg(test)]
-mod refresh_tests {
+mod tests {
     use super::*;
     use crate::commands::test_utils::TestEnv;
 
