@@ -42,7 +42,6 @@ tempfile = "3.8"
 
 [package.metadata.dist]
 # Package-specific distribution settings
-targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
 installers = ["shell", "powershell"]
 
 [workspace.package]
@@ -59,6 +58,10 @@ members = [
 cargo-dist-version = "0.19.1"
 ci = ["github"]
 allow-dirty = ["ci"]
+# Both apps (gik and the gik-merge-ast helper) ship for these targets.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+# Build every release artifact on pull requests (uploaded to the run, never published).
+pr-run-mode = "upload"
 
 [profile.dist]
 inherits = "release"

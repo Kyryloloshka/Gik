@@ -1,0 +1,106 @@
+name: CI
+
+# Checks every pull request and every push to main: the workspace builds,
+# all tests pass on each release platform, and the release-profile binaries
+# work. Publishing stays in release.yml, which only publishes on version tags.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The same platforms cargo-dist releases for.
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # Builds both binaries; the merge e2e test runs the debug helper.
+      - name: Build
+        run: cargo build --workspace --all-targets --locked
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+  lint:
+    name: clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # Fails on clippy errors (deny-by-default lints); warnings are reported only.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+  release-build:
+    name: release smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries (dist profile)
+        run: cargo build --workspace --profile dist --locked
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "${RUNNER_OS}" = "Windows" ]; then ext=".exe"; fi
+          bin="$PWD/target/dist"
+          gik="$bin/gik$ext"
+          helper="$bin/gik-merge-ast$ext"
+
+          "$gik" --version
+          "$helper" --version
+
+          # Both sides append a different function: the AST helper must merge it.
+          req='{"path":"lib.rs","language":"rust","base":"fn a() {}\n","ours":"fn a() {}\n\nfn ours() {}\n","theirs":"fn a() {}\n\nfn theirs() {}\n"}'
+          out=$(printf '%s' "$req" | "$helper" merge --lang rust)
+          echo "$out"
+          echo "$out" | grep -q '"status":"resolved"'
+          echo "$out" | grep -q 'fn ours()'
+          echo "$out" | grep -q 'fn theirs()'
+
+          # A real repository round trip with the release gik binary.
+          repo=$(mktemp -d)
+          cd "$repo"
+          "$gik" init
+          "$gik" config user.name "CI"
+          "$gik" config user.email "ci@example.com"
+          echo "hello" > a.txt
+          "$gik" stage .
+          "$gik" commit -m "first"
+          "$gik" status
+          "$gik" log

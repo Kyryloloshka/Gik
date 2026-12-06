@@ -109,6 +109,12 @@ mod tests {
             .join("debug")
             .join(exe);
         if !helper.is_file() {
+            // CI builds the workspace first, so a missing helper there is a bug.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "{} must be built before tests in CI",
+                helper.display()
+            );
             eprintln!(
                 "skipping: {} not built (cargo build -p gik-merge-ast)",
                 helper.display()
