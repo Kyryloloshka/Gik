@@ -359,11 +359,13 @@ pub fn install_merge_ast() -> Result<PathBuf> {
         }
     }
 
-    // 2. Download from GitHub Releases
+    // 2. Download from GitHub Releases (cargo-dist: .zip on Windows, .tar.xz elsewhere)
     let target_arch = self_update::get_target();
+    let archive = ReleaseArchive::for_target(target_arch);
     let download_url = format!(
-        "https://github.com/Kyryloloshka/Gik/releases/latest/download/gik-merge-ast-{}.zip",
-        target_arch
+        "https://github.com/Kyryloloshka/Gik/releases/latest/download/gik-merge-ast-{}{}",
+        target_arch,
+        archive.extension()
     );
 
     println!("Downloading from {}...", download_url);
@@ -374,48 +376,31 @@ pub fn install_merge_ast() -> Result<PathBuf> {
             let mut bytes = Vec::new();
             response.into_reader().read_to_end(&mut bytes)?;
 
-            // Unpack ZIP archive in memory
-            let cursor = std::io::Cursor::new(bytes);
-            let mut zip = zip::ZipArchive::new(cursor).map_err(|e| {
-                GikError::Network(format!("Failed to open downloaded archive: {}", e))
+            let binary = archive.extract_file(&bytes, MERGE_AST_BIN_NAME)?.ok_or_else(|| {
+                GikError::NotFound(format!(
+                    "Binary {} not found inside downloaded archive",
+                    MERGE_AST_BIN_NAME
+                ))
             })?;
+            fs::write(&target_dest, binary)?;
 
-            for i in 0..zip.len() {
-                let mut file = zip.by_index(i).map_err(|e| {
-                    GikError::Network(format!("Failed to read archive entry: {}", e))
-                })?;
-                let outpath = match file.enclosed_name() {
-                    Some(path) => path.to_owned(),
-                    None => continue,
-                };
-
-                if outpath.file_name() == Some(std::ffi::OsStr::new(MERGE_AST_BIN_NAME)) {
-                    let mut outfile = fs::File::create(&target_dest)?;
-                    std::io::copy(&mut file, &mut outfile)?;
-
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        fs::set_permissions(&target_dest, fs::Permissions::from_mode(0o755))?;
-                    }
-
-                    println!(
-                        "{}",
-                        format!(
-                            "Successfully installed '{}' to {}",
-                            MERGE_AST_MOD_NAME,
-                            target_dest.display()
-                        )
-                        .green()
-                    );
-                    reset_languages()?;
-                    return Ok(target_dest);
-                }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&target_dest, fs::Permissions::from_mode(0o755))?;
             }
-            Err(GikError::NotFound(format!(
-                "Binary {} not found inside downloaded archive",
-                MERGE_AST_BIN_NAME
-            )))
+
+            println!(
+                "{}",
+                format!(
+                    "Successfully installed '{}' to {}",
+                    MERGE_AST_MOD_NAME,
+                    target_dest.display()
+                )
+                .green()
+            );
+            reset_languages()?;
+            Ok(target_dest)
         }
         Err(e) => {
             // Check if there is already a compiled binary in target/
@@ -443,6 +428,73 @@ pub fn install_merge_ast() -> Result<PathBuf> {
                 "Failed to download mod from {}: {}. If compiling from source, run 'cargo build -p gik-merge-ast --release'.",
                 download_url, e
             )))
+        }
+    }
+}
+
+/// Archive format of a cargo-dist release asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseArchive {
+    Zip,
+    TarXz,
+}
+
+impl ReleaseArchive {
+    /// cargo-dist's defaults: `.zip` for Windows targets, `.tar.xz` for the rest.
+    fn for_target(target: &str) -> Self {
+        if target.contains("windows") {
+            Self::Zip
+        } else {
+            Self::TarXz
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Zip => ".zip",
+            Self::TarXz => ".tar.xz",
+        }
+    }
+
+    /// Returns the contents of the first entry whose file name is `file_name`
+    /// (at any depth: cargo-dist tarballs wrap files in a top-level folder).
+    fn extract_file(self, archive: &[u8], file_name: &str) -> Result<Option<Vec<u8>>> {
+        let bad = |e: &dyn std::fmt::Display| {
+            GikError::Network(format!("Failed to read downloaded archive: {}", e))
+        };
+        let wanted = Some(std::ffi::OsStr::new(file_name));
+        match self {
+            Self::Zip => {
+                let mut zip =
+                    zip::ZipArchive::new(std::io::Cursor::new(archive)).map_err(|e| bad(&e))?;
+                for i in 0..zip.len() {
+                    let mut entry = zip.by_index(i).map_err(|e| bad(&e))?;
+                    let is_wanted = entry
+                        .enclosed_name()
+                        .is_some_and(|p| p.file_name() == wanted);
+                    if is_wanted {
+                        let mut out = Vec::new();
+                        entry.read_to_end(&mut out)?;
+                        return Ok(Some(out));
+                    }
+                }
+                Ok(None)
+            }
+            Self::TarXz => {
+                let mut tar_bytes = Vec::new();
+                lzma_rs::xz_decompress(&mut std::io::Cursor::new(archive), &mut tar_bytes)
+                    .map_err(|e| bad(&e))?;
+                let mut tar = tar::Archive::new(std::io::Cursor::new(tar_bytes));
+                for entry in tar.entries()? {
+                    let mut entry = entry?;
+                    if entry.path()?.file_name() == wanted {
+                        let mut out = Vec::new();
+                        entry.read_to_end(&mut out)?;
+                        return Ok(Some(out));
+                    }
+                }
+                Ok(None)
+            }
         }
     }
 }
@@ -478,6 +530,64 @@ pub fn uninstall_merge_ast() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_release_archive_matches_cargo_dist_defaults() {
+        assert_eq!(
+            ReleaseArchive::for_target("x86_64-pc-windows-msvc").extension(),
+            ".zip"
+        );
+        assert_eq!(
+            ReleaseArchive::for_target("x86_64-unknown-linux-gnu").extension(),
+            ".tar.xz"
+        );
+        assert_eq!(
+            ReleaseArchive::for_target("aarch64-apple-darwin").extension(),
+            ".tar.xz"
+        );
+    }
+
+    #[test]
+    fn test_extract_from_tar_xz_with_top_level_folder() {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (path, data) in [
+                ("gik-merge-ast-x86_64-unknown-linux-gnu/README.md", &b"docs"[..]),
+                ("gik-merge-ast-x86_64-unknown-linux-gnu/gik-merge-ast", &b"ELF-binary"[..]),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o755);
+                header.set_cksum();
+                builder.append_data(&mut header, path, data).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut std::io::Cursor::new(tar_bytes), &mut xz).unwrap();
+
+        let got = ReleaseArchive::TarXz.extract_file(&xz, "gik-merge-ast").unwrap();
+        assert_eq!(got.as_deref(), Some(&b"ELF-binary"[..]));
+        let missing = ReleaseArchive::TarXz.extract_file(&xz, "nope").unwrap();
+        assert!(missing.is_none());
+    }
+
+    #[test]
+    fn test_extract_from_zip() {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            zip.start_file("gik-merge-ast.exe", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zip, b"PE-binary").unwrap();
+            zip.finish().unwrap();
+        }
+        let got = ReleaseArchive::Zip
+            .extract_file(buf.get_ref(), "gik-merge-ast.exe")
+            .unwrap();
+        assert_eq!(got.as_deref(), Some(&b"PE-binary"[..]));
+    }
 
     #[test]
     fn test_language_detection_by_path() {
