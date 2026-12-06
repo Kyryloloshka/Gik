@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 
 #[derive(Parser)]
 #[command(name = "gik-merge-ast")]
-#[command(version = "0.1.0", about = "AST-aware syntax tree 3-way merge helper for Gik")]
+#[command(version, about = "AST-aware syntax tree 3-way merge helper for Gik")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -125,7 +125,7 @@ fn main() {
             emit_json(&resp);
         }
         None => {
-            println!("gik-merge-ast 0.1.0 - Gik AST syntax merge helper");
+            println!("gik-merge-ast {} - Gik AST syntax merge helper", env!("CARGO_PKG_VERSION"));
             println!("Usage: gik-merge-ast merge --lang <language>");
             println!("       gik-merge-ast --list-langs");
         }

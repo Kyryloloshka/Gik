@@ -1,6 +1,6 @@
 [package]
 name = "gik"
-version = "0.3.38"
+version.workspace = true
 edition = "2021"
 description = "A Git-like transactional version control system written in Rust"
 repository = "https://github.com/Kyryloloshka/Gik"
@@ -42,6 +42,9 @@ tempfile = "3.8"
 # Package-specific distribution settings
 targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
 installers = ["shell", "powershell"]
+
+[workspace.package]
+version = "0.3.38"
 
 [workspace]
 members = [

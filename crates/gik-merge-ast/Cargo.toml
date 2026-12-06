@@ -1,6 +1,6 @@
 [package]
 name = "gik-merge-ast"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "AST-aware 3-way syntax tree merge helper for Gik"
 authors = ["Gik Developer"]
