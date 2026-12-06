@@ -81,20 +81,22 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
     // Set MERGE_HEAD early so if they abort/Ctrl+C, the state is remembered.
     storage.session().set_merge_head(&full_hash)?;
 
+    let mut stager = BatchStager::new();
+    let loop_result: Result<()> = (|| {
     for (path, action) in actions {
         match action {
             MergeAction::KeepOurs => {}
             MergeAction::TakeTheirs(hash) => {
                 println!("Updating {}", path);
                 write_blob_to_disk(storage, &hash, &path)?;
-                crate::commands::stage::stage(storage, path)?;
+                stager.stage(storage, &path)?;
             }
             MergeAction::DeleteOurs => {
                 println!("Removing {}", path);
                 if Path::new(&path).exists() {
                     fs::remove_file(&path)?;
                 }
-                storage.index().unstage_file(&path)?;
+                stager.unstage(path);
             }
             MergeAction::Merge { base, ours, theirs } => {
                 let base_content = if let Some(h) = base {
@@ -113,14 +115,57 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
                     Vec::new()
                 };
 
-                let result =
-                    text_strategy.merge(base_content.as_deref(), &ours_content, &theirs_content);
+                let ast_result = crate::core::merge::ast::try_ast_merge(
+                    &path,
+                    base_content.as_deref(),
+                    &ours_content,
+                    &theirs_content,
+                );
+
+                let mut ast_markers: Option<Vec<u8>> = None;
+                let (result, was_ast_merged) = match ast_result {
+                    Some(o) => {
+                        if let MergeResult::Conflict { .. } = &o.result {
+                            if let Some(m) = &o.message {
+                                println!("AST merge: {}", m);
+                            }
+                            ast_markers = o.conflict_markers;
+                            (o.result, false)
+                        } else {
+                            (o.result, true)
+                        }
+                    }
+                    None => {
+                        let text_res = text_strategy.merge(
+                            base_content.as_deref(),
+                            &ours_content,
+                            &theirs_content,
+                        );
+                        if let MergeResult::Conflict { .. } = &text_res {
+                            if crate::core::mods::should_suggest_ast_mod(&path) {
+                                println!(
+                                    "{}",
+                                    format!(
+                                        "Hint: Conflict in {}. Install AST merge with 'gik mod install merge-ast' for smart syntax-level resolution.",
+                                        path
+                                    )
+                                    .cyan()
+                                );
+                            }
+                        }
+                        (text_res, false)
+                    }
+                };
 
                 match result {
                     MergeResult::Resolved(content) => {
-                        println!("Auto-merged {}", path);
+                        if was_ast_merged {
+                            println!("Auto-merged {} (AST syntax merge)", path);
+                        } else {
+                            println!("Auto-merged {}", path);
+                        }
                         write_content_to_disk(&content, &path)?;
-                        crate::commands::stage::stage(storage, path)?;
+                        stager.stage(storage, &path)?;
                     }
                     MergeResult::Conflict { ours, theirs, .. } => {
                         conflicts_exist = true;
@@ -141,18 +186,12 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
                         println!("");
 
                         if resolve_all_manually {
-                            let mut combined = Vec::new();
-                            combined.extend_from_slice(b"<<<<<<< HEAD\n");
-                            combined.extend_from_slice(&ours);
-                            if !ours.ends_with(b"\n") && !ours.is_empty() {
-                                combined.extend_from_slice(b"\n");
-                            }
-                            combined.extend_from_slice(b"=======\n");
-                            combined.extend_from_slice(&theirs);
-                            if !theirs.ends_with(b"\n") && !theirs.is_empty() {
-                                combined.extend_from_slice(b"\n");
-                            }
-                            combined.extend_from_slice(format!(">>>>>>> {}\n", target).as_bytes());
+                            let combined = conflict_file_content(
+                                ast_markers.as_deref(),
+                                &ours,
+                                &theirs,
+                                target,
+                            );
 
                             write_content_to_disk(&combined, &path)?;
                             println!("Conflict markers written to {}.", path);
@@ -179,40 +218,33 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
                         match selection {
                             0 => {
                                 write_content_to_disk(&ours, &path)?;
-                                crate::commands::stage::stage(storage, path)?;
+                                stager.stage(storage, &path)?;
                             }
                             1 => {
                                 write_content_to_disk(&theirs, &path)?;
-                                crate::commands::stage::stage(storage, path)?;
+                                stager.stage(storage, &path)?;
                             }
                             2 => {
                                 let mut combined = ours.clone();
                                 combined.extend_from_slice(b"\n");
                                 combined.extend_from_slice(&theirs);
                                 write_content_to_disk(&combined, &path)?;
-                                crate::commands::stage::stage(storage, path)?;
+                                stager.stage(storage, &path)?;
                             }
                             3 => {
                                 let mut combined = theirs.clone();
                                 combined.extend_from_slice(b"\n");
                                 combined.extend_from_slice(&ours);
                                 write_content_to_disk(&combined, &path)?;
-                                crate::commands::stage::stage(storage, path)?;
+                                stager.stage(storage, &path)?;
                             }
                             4 => {
-                                let mut combined = Vec::new();
-                                combined.extend_from_slice(b"<<<<<<< HEAD\n");
-                                combined.extend_from_slice(&ours);
-                                if !ours.ends_with(b"\n") && !ours.is_empty() {
-                                    combined.extend_from_slice(b"\n");
-                                }
-                                combined.extend_from_slice(b"=======\n");
-                                combined.extend_from_slice(&theirs);
-                                if !theirs.ends_with(b"\n") && !theirs.is_empty() {
-                                    combined.extend_from_slice(b"\n");
-                                }
-                                combined
-                                    .extend_from_slice(format!(">>>>>>> {}\n", target).as_bytes());
+                                let combined = conflict_file_content(
+                                    ast_markers.as_deref(),
+                                    &ours,
+                                    &theirs,
+                                    target,
+                                );
 
                                 write_content_to_disk(&combined, &path)?;
 
@@ -221,23 +253,16 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
                                 let mut input = String::new();
                                 std::io::stdin().read_line(&mut input).unwrap();
 
-                                crate::commands::stage::stage(storage, path)?;
+                                stager.stage(storage, &path)?;
                             }
                             5 => {
                                 resolve_all_manually = true;
-                                let mut combined = Vec::new();
-                                combined.extend_from_slice(b"<<<<<<< HEAD\n");
-                                combined.extend_from_slice(&ours);
-                                if !ours.ends_with(b"\n") && !ours.is_empty() {
-                                    combined.extend_from_slice(b"\n");
-                                }
-                                combined.extend_from_slice(b"=======\n");
-                                combined.extend_from_slice(&theirs);
-                                if !theirs.ends_with(b"\n") && !theirs.is_empty() {
-                                    combined.extend_from_slice(b"\n");
-                                }
-                                combined
-                                    .extend_from_slice(format!(">>>>>>> {}\n", target).as_bytes());
+                                let combined = conflict_file_content(
+                                    ast_markers.as_deref(),
+                                    &ours,
+                                    &theirs,
+                                    target,
+                                );
 
                                 write_content_to_disk(&combined, &path)?;
                                 println!("Conflict markers written to {}.", path);
@@ -254,6 +279,13 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
             }
         }
     }
+    Ok(())
+    })();
+
+    // Always apply what was staged so far (even on abort/error), in one batch.
+    let flush_result = stager.flush(storage, target);
+    loop_result?;
+    flush_result?;
 
     if resolve_all_manually {
         println!("All remaining conflicts have markers written.");
@@ -270,7 +302,7 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
     let status = crate::core::workspace::get_status(storage)?;
     for (path, _) in status.unstaged.iter().chain(status.staged.iter()) {
         if let Ok(content) = std::fs::read_to_string(path) {
-            if content.contains("<<<<<<< HEAD") && content.contains("=======") {
+            if has_conflict_markers(&content) {
                 println!("Warning: File {} still contains conflict markers.", path);
                 println!(
                     "Auto-commit aborted. Please resolve conflicts and run `gik merge --continue`."
@@ -294,12 +326,76 @@ pub fn merge(storage: &Storage, target: &str) -> Result<()> {
     Ok(())
 }
 
+/// Collects index updates made during a merge and applies them in a single
+/// index transaction and a single undo batch.
+struct BatchStager {
+    matcher: crate::core::ignore::IgnoreMatcher,
+    pending: Vec<(String, Option<crate::core::models::IndexEntry>)>,
+}
+
+impl BatchStager {
+    fn new() -> Self {
+        Self {
+            matcher: crate::core::ignore::IgnoreMatcher::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Equivalent of `gik stage <path>` for a single file, deferred to `flush`.
+    fn stage(&mut self, storage: &Storage, path: &str) -> Result<()> {
+        let normalized = path.replace('\\', "/");
+        if self.matcher.is_ignored(&normalized) {
+            println!(
+                "Path '{}' is ignored by {}",
+                path,
+                crate::config::IGNORE_FILE_NAME
+            );
+            return Ok(());
+        }
+        let entry = crate::core::workspace::prepare_index_entry(storage, Path::new(path))?;
+        self.pending.push((normalized, Some(entry)));
+        Ok(())
+    }
+
+    fn unstage(&mut self, path: String) {
+        self.pending.push((path.replace('\\', "/"), None));
+    }
+
+    fn flush(&mut self, storage: &Storage, target: &str) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        storage.index().apply_updates(self.pending.drain(..))?;
+        storage.commit_batch(
+            crate::core::models::CommandType::Merge,
+            &format!("gik merge {}", target),
+        )?;
+        Ok(())
+    }
+}
+
+/// True if some line starts with `<<<<<<< `, a later line is exactly `=======`
+/// and a still later line starts with `>>>>>>> ` (works for HEAD- and ours-style markers).
+fn has_conflict_markers(content: &str) -> bool {
+    let mut stage = 0;
+    for line in content.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        match stage {
+            0 if line.starts_with("<<<<<<< ") => stage = 1,
+            1 if line == "=======" => stage = 2,
+            2 if line.starts_with(">>>>>>> ") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn continue_merge(storage: &Storage) -> Result<()> {
     if let Some(merge_head) = storage.session().get_merge_head()? {
         let status = crate::core::workspace::get_status(storage)?;
         for (path, _) in status.unstaged.iter().chain(status.staged.iter()) {
             if let Ok(content) = std::fs::read_to_string(path) {
-                if content.contains("<<<<<<< HEAD") && content.contains("=======") {
+                if has_conflict_markers(&content) {
                     return Err(crate::error::GikError::Validation(format!(
                         "Cannot continue merge. File {} still contains conflict markers.",
                         path
@@ -357,3 +453,29 @@ fn write_content_to_disk(content: &[u8], path: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+/// Content to write for a manually-resolved conflict: AST-localized markers when
+/// available, otherwise whole-file markers.
+fn conflict_file_content(
+    ast_markers: Option<&[u8]>,
+    ours: &[u8],
+    theirs: &[u8],
+    target: &str,
+) -> Vec<u8> {
+    if let Some(m) = ast_markers {
+        return m.to_vec();
+    }
+    let mut combined = Vec::new();
+    combined.extend_from_slice(b"<<<<<<< HEAD\n");
+    combined.extend_from_slice(ours);
+    if !ours.ends_with(b"\n") && !ours.is_empty() {
+        combined.extend_from_slice(b"\n");
+    }
+    combined.extend_from_slice(b"=======\n");
+    combined.extend_from_slice(theirs);
+    if !theirs.ends_with(b"\n") && !theirs.is_empty() {
+        combined.extend_from_slice(b"\n");
+    }
+    combined.extend_from_slice(format!(">>>>>>> {}\n", target).as_bytes());
+    combined
+}

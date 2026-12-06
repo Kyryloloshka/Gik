@@ -183,19 +183,31 @@ fn apply_groups(base_lines: &[&str], groups: Vec<ConflictGroup>) -> (String, boo
 impl MergeStrategy for TextMergeStrategy {
     fn merge(&self, base: Option<&[u8]>, ours: &[u8], theirs: &[u8]) -> MergeResult {
         let base_bytes = base.unwrap_or(b"");
-        let ours_str = std::str::from_utf8(ours).unwrap_or("");
-        let theirs_str = std::str::from_utf8(theirs).unwrap_or("");
-        let base_str = std::str::from_utf8(base_bytes).unwrap_or("");
 
-        if ours_str == theirs_str {
+        // Trivial cases are decided on raw bytes, so they hold for any content.
+        if ours == theirs {
             return MergeResult::Resolved(ours.to_vec());
         }
-        if ours_str == base_str {
+        if ours == base_bytes {
             return MergeResult::Resolved(theirs.to_vec());
         }
-        if theirs_str == base_str {
+        if theirs == base_bytes {
             return MergeResult::Resolved(ours.to_vec());
         }
+
+        // Both sides changed the file. Non-UTF-8 (binary) content cannot be
+        // merged line by line, so it is a conflict rather than a silent pick.
+        let (Ok(ours_str), Ok(theirs_str), Ok(base_str)) = (
+            std::str::from_utf8(ours),
+            std::str::from_utf8(theirs),
+            std::str::from_utf8(base_bytes),
+        ) else {
+            return MergeResult::Conflict {
+                base: base.map(|b| b.to_vec()),
+                ours: ours.to_vec(),
+                theirs: theirs.to_vec(),
+            };
+        };
 
         let diff_ours = TextDiff::from_lines(base_str, ours_str);
         let diff_theirs = TextDiff::from_lines(base_str, theirs_str);

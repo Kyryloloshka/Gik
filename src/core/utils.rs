@@ -62,6 +62,39 @@ pub fn resolve_hash(
     }
 }
 
+/// Modification time of a file in whole seconds since the Unix epoch.
+pub fn file_mtime_secs(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Guards the index stat cache against the "racy clean" problem.
+///
+/// The index records mtime with one-second precision. A file written in the
+/// same second it was indexed can change again within that second without
+/// changing its size or mtime, so the cache would wrongly report it as
+/// unchanged. Like git, such entries are "smudged" (mtime 0, which never
+/// matches a real file) so the next scan always re-hashes them.
+pub fn smudge_racy_mtime(mtime: u64, now_secs: u64) -> u64 {
+    if mtime >= now_secs {
+        0
+    } else {
+        mtime
+    }
+}
+
+/// The mtime to store in an index entry for a file with this metadata.
+pub fn index_mtime(meta: &std::fs::Metadata) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    smudge_racy_mtime(file_mtime_secs(meta), now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,5 +109,15 @@ mod tests {
         assert_eq!(resolve_path(cwd1, root, "."), "src");
         assert_eq!(resolve_path(root, root, "."), ".");
         assert_eq!(resolve_path(root, root, "src/main.rs"), "src/main.rs");
+    }
+
+    #[test]
+    fn test_smudge_racy_mtime() {
+        let now = 1_700_000_000;
+        // Modified in the current second (or in the future): cannot be trusted.
+        assert_eq!(smudge_racy_mtime(now, now), 0);
+        assert_eq!(smudge_racy_mtime(now + 5, now), 0);
+        // Modified in an earlier second: safe to cache.
+        assert_eq!(smudge_racy_mtime(now - 1, now), now - 1);
     }
 }

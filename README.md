@@ -73,6 +73,15 @@ gik merge main                 # Merge main into current bookmark
 gik merge --continue           # Continue merge after resolving conflicts manually
 ```
 
+**Tree-sitter AST merge** (optional `gik mod install merge-ast`): for supported languages gik parses base/ours/theirs
+with tree-sitter and merges at the level of syntax members (functions, imports, classes, ...) instead of lines, so
+independent edits to different members never conflict, even when they touch adjacent lines. Only members edited on
+both sides are conflicts, and just those members get `<<<<<<<` / `|||||||` / `=======` / `>>>>>>>` markers while the
+rest of the file stays merged. Files that fail to parse, or unsupported languages, fall back to the line-based merge.
+JSON files are merged key by key (not by line) and keep ours' key order, indentation and line endings; JSONC or otherwise unparseable JSON falls back to the line-based merge.
+If one side only reorders members, ours' order is kept.
+`GIK_MERGE_AST_BIN` is a developer override that points gik at a specific `gik-merge-ast` binary.
+
 ### 6. Remote Sync
 ```bash
 gik config remote.origin.url https://github.com/user/repo.git

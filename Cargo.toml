@@ -1,6 +1,6 @@
 [package]
 name = "gik"
-version = "0.3.38"
+version.workspace = true
 edition = "2021"
 description = "A Git-like transactional version control system written in Rust"
 repository = "https://github.com/Kyryloloshka/Gik"
@@ -33,23 +33,35 @@ serde_json = "1.0.150"
 indicatif = "0.17.8"
 memmap2 = "0.9.10"
 lru = "0.18.0"
+tar = "0.4"
+lzma-rs = "0.3"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3.8"
 
 [package.metadata.dist]
 # Package-specific distribution settings
-targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
 installers = ["shell", "powershell"]
 
+[workspace.package]
+version = "0.3.39"
+
 [workspace]
-members = ["."]
+members = [
+    ".",
+    "crates/gik-merge-ast",
+]
 
 [workspace.metadata.dist]
 # Global CI/Distribution settings
 cargo-dist-version = "0.19.1"
 ci = ["github"]
 allow-dirty = ["ci"]
+# Both apps (gik and the gik-merge-ast helper) ship for these targets.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+# Build every release artifact on pull requests (uploaded to the run, never published).
+pr-run-mode = "upload"
 
 [profile.dist]
 inherits = "release"

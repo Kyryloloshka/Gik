@@ -19,24 +19,37 @@ pub fn auto_stage(storage: &Storage) -> Result<()> {
 
     // 3. Remove files from index that have been deleted from disk
     let disk_files = get_disk_state(storage)?;
-    let index_files = storage.index().get_all_staged_files()?;
-    for (path, _) in index_files {
-        if !disk_files.contains_key(&path) {
-            let old_entry = storage.index().unstage_file(&path)?;
-            if let Some(_e) = old_entry.clone() {
-                storage.log_action(crate::core::models::UndoAction::UpdateIndex {
-                    path: path.clone(),
-                    old_entry,
-                    new_entry: None,
-                });
-            }
-        }
-    }
+    let deleted = storage
+        .index()
+        .get_all_staged_files()?
+        .into_iter()
+        .filter(|(path, _)| !disk_files.contains_key(path))
+        .map(|(path, _)| (path, None));
+    storage.index().apply_updates(deleted)?;
 
     // 4. Commit transaction batch
     storage.commit_batch(crate::core::models::CommandType::Stage, "gik stage .")?;
 
     Ok(())
+}
+
+/// Hashes the file at `path`, stores its blob if missing and returns the index
+/// entry to stage for it. Does not touch the index itself.
+pub fn prepare_index_entry(
+    storage: &Storage,
+    path: &std::path::Path,
+) -> Result<crate::core::models::IndexEntry> {
+    let meta = std::fs::metadata(path)?;
+    let size = meta.len();
+    let hash = crate::core::objects::hash_blob(&std::fs::File::open(path)?, size)?;
+    if !storage.objects().contains_object(&hash)? {
+        crate::core::objects::compress_blob(std::fs::File::open(path)?, size, &hash, storage)?;
+    }
+    Ok(crate::core::models::IndexEntry {
+        hash,
+        size,
+        mtime: crate::core::utils::index_mtime(&meta),
+    })
 }
 
 /// Only removes files from the index that are now ignored according to ignore rules.
@@ -140,12 +153,7 @@ pub fn restore_workspace(storage: &Storage, target_commit: &Hash) -> Result<()> 
             if disk_hash == &hash {
                 if let Ok(meta) = std::fs::metadata(&path) {
                     let size = meta.len();
-                    let mtime = meta
-                        .modified()
-                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-                        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                        .unwrap_or(std::time::Duration::from_secs(0))
-                        .as_secs();
+                    let mtime = crate::core::utils::index_mtime(&meta);
 
                     new_index_entries.insert(
                         path,
@@ -179,12 +187,7 @@ pub fn restore_workspace(storage: &Storage, target_commit: &Hash) -> Result<()> 
 
         let meta = std::fs::metadata(&path)?;
         let size = meta.len();
-        let mtime = meta
-            .modified()
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap_or(std::time::Duration::from_secs(0))
-            .as_secs();
+        let mtime = crate::core::utils::index_mtime(&meta);
 
         new_index_entries.insert(path, crate::core::models::IndexEntry {
             hash,
@@ -200,6 +203,32 @@ pub fn restore_workspace(storage: &Storage, target_commit: &Hash) -> Result<()> 
 
 use ignore::WalkBuilder;
 
+/// Writes refreshed stat info (mtime) for content-identical entries back to the
+/// index in a single transaction, like git's index refresh. Best effort: the
+/// refresh is only a cache, so failures are ignored. Not logged for undo since
+/// no content changes.
+fn refresh_index_entries(
+    storage: &Storage,
+    refreshed: Vec<(String, crate::core::models::IndexEntry)>,
+) {
+    let Ok(current) = storage.index().get_all_staged_entries() else {
+        return;
+    };
+    let mut map: HashMap<String, crate::core::models::IndexEntry> = current.into_iter().collect();
+    let mut changed = false;
+    for (path, new_entry) in refreshed {
+        if let Some(e) = map.get_mut(&path) {
+            if e.hash == new_entry.hash && e.size == new_entry.size && e.mtime != new_entry.mtime {
+                e.mtime = new_entry.mtime;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let _ = storage.index().set_index_entries(&map);
+    }
+}
+
 fn get_disk_state(storage: &Storage) -> Result<HashMap<String, Hash>> {
     let mut disk_files = HashMap::new();
     let root = std::env::current_dir()?;
@@ -213,11 +242,14 @@ fn get_disk_state(storage: &Storage) -> Result<HashMap<String, Hash>> {
     let builder = build_walker(&root);
 
     let (tx, rx) = std::sync::mpsc::channel();
+    let (refresh_tx, refresh_rx) =
+        std::sync::mpsc::channel::<(String, crate::core::models::IndexEntry)>();
     let index_entries = std::sync::Arc::new(index_entries);
     let root_arc = std::sync::Arc::new(root.clone());
 
     builder.build_parallel().run(|| {
         let tx = tx.clone();
+        let refresh_tx = refresh_tx.clone();
         let index_entries = index_entries.clone();
         let root = root_arc.clone();
 
@@ -261,6 +293,23 @@ fn get_disk_state(storage: &Storage) -> Result<HashMap<String, Hash>> {
 
                 if let Ok(file) = std::fs::File::open(path) {
                     if let Ok(hash) = crate::core::objects::hash_file(&file, size) {
+                        // Stat mismatch but identical content (e.g. a smudged racy
+                        // entry): remember it so the index can be refreshed.
+                        if let Some(cached) = index_entries.get(normalized_path.as_ref()) {
+                            if cached.hash == hash && cached.size == size {
+                                let new_mtime = crate::core::utils::index_mtime(&metadata);
+                                if new_mtime != cached.mtime {
+                                    let _ = refresh_tx.send((
+                                        normalized_path.to_string(),
+                                        crate::core::models::IndexEntry {
+                                            hash: hash.clone(),
+                                            size,
+                                            mtime: new_mtime,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
                         let _ = tx.send((normalized_path.into_owned(), hash));
                     }
                 }
@@ -271,9 +320,15 @@ fn get_disk_state(storage: &Storage) -> Result<HashMap<String, Hash>> {
     });
 
     drop(tx);
+    drop(refresh_tx);
 
     for (path, hash) in rx {
         disk_files.insert(path, hash);
+    }
+
+    let refreshed: Vec<_> = refresh_rx.into_iter().collect();
+    if !refreshed.is_empty() {
+        refresh_index_entries(storage, refreshed);
     }
 
     Ok(disk_files)
@@ -375,40 +430,35 @@ fn scan_and_stage(storage: &Storage, _matcher: &IgnoreMatcher) -> Result<()> {
 
     drop(tx);
 
-    for (normalized_path, hash, size, mtime) in rx {
-        let entry = crate::core::models::IndexEntry {
-            hash: hash.clone(),
-            size,
-            mtime,
-        };
-        let old_entry = storage.index().get_staged_entry(&normalized_path)?;
-        storage.index().set_staged_entry(&normalized_path, &entry)?;
-        storage.log_action(crate::core::models::UndoAction::UpdateIndex {
-            path: normalized_path,
-            old_entry,
-            new_entry: Some(entry),
-        });
-    }
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let updates: Vec<_> = rx
+        .into_iter()
+        .map(|(normalized_path, hash, size, mtime)| {
+            let entry = crate::core::models::IndexEntry {
+                hash,
+                size,
+                mtime: crate::core::utils::smudge_racy_mtime(mtime, now_secs),
+            };
+            (normalized_path, Some(entry))
+        })
+        .collect();
+    storage.index().apply_updates(updates)?;
 
     Ok(())
 }
 
 fn remove_ignored_from_index(storage: &Storage, matcher: &IgnoreMatcher) -> Result<()> {
-    let currently_staged = storage.index().get_all_staged_files()?;
-    for (path, _) in currently_staged {
+    let mut removed = Vec::new();
+    for (path, _) in storage.index().get_all_staged_files()? {
         if matcher.is_ignored(&path) {
             println!("Removing ignored file from index: {}", path);
-            let old_entry = storage.index().unstage_file(&path)?;
-            if let Some(_e) = old_entry.clone() {
-                storage.log_action(crate::core::models::UndoAction::UpdateIndex {
-                    path: path.clone(),
-                    old_entry,
-                    new_entry: None,
-                });
-            }
+            removed.push((path, None));
         }
     }
-    Ok(())
+    storage.index().apply_updates(removed)
 }
 
 fn build_walker(root: &std::path::Path) -> WalkBuilder {
@@ -424,4 +474,75 @@ fn build_walker(root: &std::path::Path) -> WalkBuilder {
     });
 
     builder
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::test_utils::TestEnv;
+
+    #[test]
+    fn test_get_status_refreshes_smudged_entries_once() {
+        let env = TestEnv::new();
+        let storage = &env.storage;
+
+        std::fs::write("a.txt", "hello").unwrap();
+        crate::commands::stage::stage(storage, "a.txt".to_string()).unwrap();
+
+        // Let the file's mtime fall out of the "racy" current second.
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+
+        // Simulate a smudged (racy) entry: correct hash/size, mtime 0.
+        let mut entries: HashMap<String, crate::core::models::IndexEntry> = storage
+            .index()
+            .get_all_staged_entries()
+            .unwrap()
+            .into_iter()
+            .collect();
+        entries.get_mut("a.txt").unwrap().mtime = 0;
+        storage.index().set_index_entries(&entries).unwrap();
+        let undo_before = storage.undo_service().get_all_transactions().unwrap().len();
+
+        let _ = get_status(storage).unwrap();
+        let refreshed = storage.index().get_staged_entry("a.txt").unwrap().unwrap();
+        assert_ne!(refreshed.mtime, 0, "entry must be refreshed after first status");
+        assert_eq!(refreshed.size, 5);
+
+        // Second call keeps it stable and still reports a clean tree.
+        let status = get_status(storage).unwrap();
+        assert!(status.unstaged.is_empty());
+        let again = storage.index().get_staged_entry("a.txt").unwrap().unwrap();
+        assert_eq!(again.mtime, refreshed.mtime);
+
+        // Refresh must not be logged for undo.
+        assert_eq!(storage.undo_service().get_all_transactions().unwrap().len(), undo_before);
+    }
+
+    #[test]
+    fn test_apply_updates_is_one_batch_and_logs_only_changes() {
+        let env = TestEnv::new();
+        let storage = &env.storage;
+        std::fs::create_dir_all("d").unwrap();
+        for i in 0..20 {
+            std::fs::write(format!("d/f{i}.txt"), format!("v{i}")).unwrap();
+        }
+        crate::commands::stage::stage(storage, "d".to_string()).unwrap();
+        assert_eq!(storage.index().get_all_staged_entries().unwrap().len(), 20);
+
+        // Staging the same directory again changes nothing and logs nothing.
+        let before = storage.undo_service().get_all_transactions().unwrap().len();
+        crate::commands::stage::stage(storage, "d".to_string()).unwrap();
+        assert_eq!(storage.undo_service().get_all_transactions().unwrap().len(), before);
+
+        // Removing a path that is not staged is a no-op; a deletion is staged.
+        std::fs::remove_file("d/f0.txt").unwrap();
+        storage
+            .index()
+            .apply_updates(vec![("missing.txt".to_string(), None)])
+            .unwrap();
+        crate::commands::stage::stage(storage, "d".to_string()).unwrap();
+        let entries = storage.index().get_all_staged_entries().unwrap();
+        assert_eq!(entries.len(), 19);
+        assert!(entries.iter().all(|(p, _)| p != "d/f0.txt"));
+    }
 }

@@ -214,4 +214,45 @@ impl<'a> IndexService<'a> {
         write_txn.commit()?;
         Ok(())
     }
+    /// Applies many index updates (`Some` = stage, `None` = remove) in one
+    /// write transaction and records every real change for undo. Prefer this
+    /// over per-file calls in loops: each of those is its own transaction.
+    pub fn apply_updates<I>(&self, updates: I) -> Result<()>
+    where
+        I: IntoIterator<Item = (String, Option<IndexEntry>)>,
+    {
+        let write_txn = self.storage.repo.db.begin_write()?;
+        let mut changes = Vec::new();
+        {
+            let mut index = write_txn.open_table(STAGE_INDEX)?;
+            for (path, new_entry) in updates {
+                let old_entry = match index.get(path.as_str())? {
+                    Some(g) => Some(deserialize_index_entry(g.value())?),
+                    None => None,
+                };
+                match &new_entry {
+                    Some(entry) => {
+                        let encoded = bincode::serialize(entry)?;
+                        index.insert(path.as_str(), encoded.as_slice())?;
+                    }
+                    None if old_entry.is_some() => {
+                        index.remove(path.as_str())?;
+                    }
+                    None => continue,
+                }
+                if old_entry != new_entry {
+                    changes.push(crate::core::models::UndoAction::UpdateIndex {
+                        path,
+                        old_entry,
+                        new_entry,
+                    });
+                }
+            }
+        }
+        write_txn.commit()?;
+        for change in changes {
+            self.storage.log_action(change);
+        }
+        Ok(())
+    }
 }

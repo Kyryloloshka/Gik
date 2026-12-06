@@ -48,6 +48,9 @@ fn run_cli() -> Result<()> {
         Commands::Update => {
             commands::update()?;
         }
+        Commands::Mod { action } => {
+            commands::mod_cmd(action)?;
+        }
         other => {
             let cwd = std::env::current_dir()?;
             let repo_root = crate::core::utils::find_repo_root(&cwd)?;
@@ -147,7 +150,7 @@ fn run_cli() -> Result<()> {
                 Commands::Show { target } => {
                     commands::show(&storage, &target)?;
                 }
-                Commands::Init | Commands::Update | Commands::Clone { .. } => unreachable!(),
+                Commands::Init | Commands::Update | Commands::Clone { .. } | Commands::Mod { .. } => unreachable!(),
             }
         }
     }

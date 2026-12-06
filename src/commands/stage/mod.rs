@@ -38,12 +38,7 @@ pub fn stage(storage: &Storage, path: String) -> Result<()> {
                     crate::core::objects::hash_blob(&file, size)?
                 };
 
-                let mtime = metadata
-                    .modified()
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                    .unwrap_or(std::time::Duration::from_secs(0))
-                    .as_secs();
+                let mtime = crate::core::utils::index_mtime(&metadata);
 
                 let file = File::open(&path)?;
                 let old_entry = storage.index().stage_file(
@@ -97,15 +92,20 @@ fn stage_directory(
 ) -> Result<()> {
     let mut stack = vec![dir_path.to_string()];
     let root = std::env::current_dir()?;
+    let mut updates = Vec::new();
 
     while let Some(current_dir) = stack.pop() {
         for entry in std::fs::read_dir(&current_dir)? {
             let entry = entry?;
             let path = entry.path();
-
-            let relative_path = path
-                .strip_prefix(&root)
-                .map_err(|e| crate::error::GikError::Validation(format!("Path error: {}", e)))?;
+            // `read_dir` yields paths relative to the cwd for a relative dir_path.
+            let relative_path = if path.is_absolute() {
+                path.strip_prefix(&root).map_err(|e| {
+                    crate::error::GikError::Validation(format!("Path error: {}", e))
+                })?
+            } else {
+                path.strip_prefix(".").unwrap_or(&path)
+            };
             let path_str = relative_path.to_str().unwrap_or("");
             if path_str.is_empty() {
                 continue;
@@ -119,40 +119,26 @@ fn stage_directory(
             if entry.file_type()?.is_dir() {
                 stack.push(path.to_string_lossy().into_owned());
             } else {
-                let file = File::open(&path)?;
-                let meta = file.metadata()?;
-                let hash = crate::core::objects::hash_blob(&file, meta.len())?;
-
-                let mtime = meta
-                    .modified()
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                    .unwrap_or(std::time::Duration::from_secs(0))
-                    .as_secs();
-
-                let file = File::open(&path)?;
-                storage
-                    .index()
-                    .stage_file(&normalized, &hash, meta.len(), mtime, file)?;
+                let index_entry = crate::core::workspace::prepare_index_entry(storage, &path)?;
+                updates.push((normalized, Some(index_entry)));
             }
         }
     }
 
     // Also handle deletions within this directory
-    let index_files = storage.index().get_all_staged_files()?;
     let dir_prefix = if dir_path.ends_with('/') || dir_path.ends_with('\\') {
-        dir_path.to_string()
+        dir_path.replace('\\', "/")
     } else {
         format!("{}/", dir_path.replace('\\', "/"))
     };
-
-    for (path, _) in index_files {
+    for (path, _) in storage.index().get_all_staged_files()? {
         if path.starts_with(&dir_prefix) && !std::path::Path::new(&path).exists() {
-            storage.index().unstage_file(&path)?;
+            updates.push((path, None));
         }
     }
 
-    Ok(())
+    // One index transaction for the whole directory; changes are logged for undo.
+    storage.index().apply_updates(updates)
 }
 
 #[cfg(test)]
